@@ -98,6 +98,13 @@ pub struct AppSettings {
 
     pub launch_at_startup: bool,
     pub start_minimized_to_tray: bool,
+
+    pub auto_check_scoop_updates: bool,
+    pub scoop_check_interval_mins: u32,
+    pub auto_update_scoop_packages: bool,
+
+    pub auto_check_app_updates: bool,
+    pub auto_install_app_updates: bool,
 }
 
 impl Default for AppSettings {
@@ -119,6 +126,11 @@ impl Default for AppSettings {
             close_to_tray: true,
             launch_at_startup: false,
             start_minimized_to_tray: true,
+            auto_check_scoop_updates: true,
+            scoop_check_interval_mins: 360,
+            auto_update_scoop_packages: false,
+            auto_check_app_updates: true,
+            auto_install_app_updates: false,
         }
     }
 }

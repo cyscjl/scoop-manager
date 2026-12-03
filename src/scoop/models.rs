@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use serde::Deserialize;
 
 use super::release_parser::ParsedRelease;
+use crate::updater::{AppUpdateInfo, StagedUpdate};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
@@ -153,14 +154,24 @@ pub struct TaskRequest {
     pub auto_shim_after_install: bool,
     pub sync_local_checkver: bool,
     pub cleanup_after_update: Vec<String>,
+    pub quiet: bool,
 }
 
 #[derive(Debug)]
 pub enum WorkerMessage {
     SnapshotReady(ScoopSnapshot),
     ReleaseParsed(Result<ParsedRelease, String>),
+    AppUpdateChecked {
+        manual: bool,
+        result: Result<AppUpdateInfo, String>,
+    },
+    AppUpdateStaged {
+        info: AppUpdateInfo,
+        result: Result<StagedUpdate, String>,
+    },
     TaskStarted {
         title: String,
+        quiet: bool,
     },
     TaskOutput(LogLine),
     TaskFinished {
@@ -170,5 +181,7 @@ pub enum WorkerMessage {
         failure_reason: Option<String>,
         blocked_by_running: Vec<String>,
         failed_request: Option<TaskRequest>,
+        quiet: bool,
+        was_bucket_sync: bool,
     },
 }

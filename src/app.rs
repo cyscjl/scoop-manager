@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
 
 use cpui::{App, IconName, Key, Place, Side, Style, Ui, Window};
 
@@ -12,7 +13,8 @@ use crate::scoop::release_parser::{
     save_manifest_to_local_bucket, ParsedRelease,
 };
 use crate::scoop::runner::{
-    open_directory, open_url, spawn_parse_release, spawn_scan, spawn_scoop_task, validate_token,
+    open_directory, open_url, spawn_check_app_update, spawn_parse_release, spawn_scan,
+    spawn_scoop_task, spawn_stage_app_update, validate_token,
 };
 use crate::scoop::scanner::{resolve_scoop_root, search_bucket_entries};
 use crate::settings::{
@@ -23,7 +25,10 @@ use crate::settings::{
 use crate::theme::{build_themes, card_group, content_bg, row_divider, section_header};
 use crate::tray::{
     capture_main_window, hide_main_window, hide_main_window_if_visible, is_force_quit_requested,
-    wake_when_main_window_visible, TrayCommand, TrayController,
+    is_main_window_visible, wake_when_main_window_visible, TrayCommand, TrayController,
+};
+use crate::updater::{
+    launch_self_update_helper, AppUpdateInfo, APP_REPO_URL, APP_VERSION,
 };
 
 cpui::actions! {
@@ -83,6 +88,10 @@ enum UiAction {
     SaveLocalManifest {
         install: bool,
     },
+    CheckAppUpdate {
+        manual: bool,
+    },
+    InstallAppUpdate,
 }
 
 pub struct ScoopApp {
@@ -146,6 +155,16 @@ pub struct ScoopApp {
     tray: Option<TrayController>,
     tray_tx: Sender<TrayCommand>,
     tray_rx: Receiver<TrayCommand>,
+
+    scheduler_started: bool,
+    started_at: Instant,
+    last_scoop_auto_check: Option<Instant>,
+    last_app_update_check: Option<Instant>,
+    app_update_checking: bool,
+    app_update_installing: bool,
+    app_update_info: Option<AppUpdateInfo>,
+    app_update_error: Option<String>,
+    pending_auto_install_app_update: bool,
 }
 
 impl Default for ScoopApp {
@@ -235,6 +254,15 @@ impl ScoopApp {
             tray: None,
             tray_tx,
             tray_rx,
+            scheduler_started: false,
+            started_at: Instant::now(),
+            last_scoop_auto_check: None,
+            last_app_update_check: None,
+            app_update_checking: false,
+            app_update_installing: false,
+            app_update_info: None,
+            app_update_error: None,
+            pending_auto_install_app_update: false,
         }
     }
 
@@ -251,10 +279,17 @@ impl ScoopApp {
                 let updatable = self.installed.iter().filter(|a| a.has_update).count();
                 let active = if self.task_running {
                     Some(self.active_task_title.as_str())
+                } else if self.app_update_installing {
+                    Some("正在下载软件更新…")
                 } else {
                     None
                 };
-                tray.update_status(updatable, active);
+                let app_upd_ver = self
+                    .app_update_info
+                    .as_ref()
+                    .filter(|i| i.has_update)
+                    .map(|i| i.latest_version.as_str());
+                tray.update_status(updatable, active, app_upd_ver);
             }
         } else if self.tray.is_some() {
             self.tray = None;
@@ -265,6 +300,80 @@ impl ScoopApp {
             } else if !self.start_minimized_watcher_spawned {
                 self.start_minimized_watcher_spawned = true;
                 wake_when_main_window_visible(ui.waker());
+            }
+        }
+    }
+
+    fn tick_auto_updates(&mut self, ui: &mut Ui<'_>) {
+        if !self.tray_runtime_allowed {
+            return;
+        }
+        if !self.scheduler_started {
+            self.scheduler_started = true;
+            let waker = ui.waker();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(15));
+                waker.wake();
+                std::thread::sleep(Duration::from_secs(10));
+                waker.wake();
+                loop {
+                    std::thread::sleep(Duration::from_secs(60));
+                    waker.wake();
+                }
+            });
+        }
+
+        // 1. Deferred Scoop Manager auto-install once any running Scoop task finishes
+        if self.pending_auto_install_app_update && !self.task_running && !self.app_update_installing
+        {
+            self.pending_auto_install_app_update = false;
+            if let Some(info) = self
+                .app_update_info
+                .clone()
+                .filter(|i| i.has_update && i.download_url.is_some())
+            {
+                self.app_update_installing = true;
+                spawn_stage_app_update(info, self.tx.clone(), ui.waker());
+            }
+        }
+
+        // 2. Scoop Manager self-update periodic check (after 12s on startup, then every 12h)
+        if self.settings.auto_check_app_updates
+            && !self.app_update_checking
+            && !self.app_update_installing
+        {
+            let due = match self.last_app_update_check {
+                None => self.started_at.elapsed() >= Duration::from_secs(12),
+                Some(last) => last.elapsed() >= Duration::from_secs(12 * 3600),
+            };
+            if due {
+                self.app_update_checking = true;
+                self.last_app_update_check = Some(Instant::now());
+                spawn_check_app_update(false, self.tx.clone(), ui.waker());
+            }
+        }
+
+        // 3. Scoop packages periodic background sync
+        if self.settings.auto_check_scoop_updates && !self.task_running && !self.scanning {
+            let interval =
+                Duration::from_secs((self.settings.scoop_check_interval_mins.max(15) as u64) * 60);
+            let due = match self.last_scoop_auto_check {
+                None => self.started_at.elapsed() >= Duration::from_secs(20),
+                Some(last) => last.elapsed() >= interval,
+            };
+            if due {
+                self.last_scoop_auto_check = Some(Instant::now());
+                let req = TaskRequest {
+                    title: "后台同步 Scoop 软件源".into(),
+                    scoop_args: vec!["update".into()],
+                    expectation: TaskExpectation::None,
+                    kill_apps_first: Vec::new(),
+                    auto_shim_after_install: false,
+                    sync_local_checkver: self.settings.sync_local_on_refresh,
+                    cleanup_after_update: Vec::new(),
+                    quiet: true,
+                };
+                spawn_scoop_task(self.scoop_root.clone(), req, self.tx.clone(), ui.waker());
             }
         }
     }
@@ -286,6 +395,19 @@ impl ScoopApp {
                 TrayCommand::OpenGitInstall => {
                     self.settings_open = false;
                     self.page = NavPage::GitInstall;
+                }
+                TrayCommand::CheckAppUpdate => {
+                    self.open_settings();
+                    self.settings_tab = SettingsTab::Releases;
+                    if self
+                        .app_update_info
+                        .as_ref()
+                        .is_some_and(|i| i.has_update && i.download_url.is_some())
+                    {
+                        action = Some(UiAction::InstallAppUpdate);
+                    } else {
+                        action = Some(UiAction::CheckAppUpdate { manual: true });
+                    }
                 }
                 TrayCommand::OpenSettings => {
                     self.open_settings();
@@ -386,7 +508,90 @@ impl ScoopApp {
                         }
                     }
                 }
-                WorkerMessage::TaskStarted { title } => {
+                WorkerMessage::AppUpdateChecked { manual, result } => {
+                    self.app_update_checking = false;
+                    match result {
+                        Ok(info) => {
+                            self.app_update_error = None;
+                            let has_update = info.has_update;
+                            let latest_ver = info.latest_version.clone();
+                            let can_auto_install = info.download_url.is_some();
+                            let no_release = info.no_release_published;
+                            self.app_update_info = Some(info.clone());
+
+                            if has_update {
+                                if self.settings.auto_install_app_updates && can_auto_install {
+                                    if !self.task_running && !self.app_update_installing {
+                                        self.app_update_installing = true;
+                                        spawn_stage_app_update(info, self.tx.clone(), ui.waker());
+                                        ui.toast(format_args!(
+                                            "发现 Scoop Manager v{latest_ver}，正在后台自动更新…"
+                                        ))
+                                        .key("app_self_update")
+                                        .persistent();
+                                    } else {
+                                        self.pending_auto_install_app_update = true;
+                                    }
+                                } else {
+                                    if is_main_window_visible() {
+                                        ui.toast(format_args!(
+                                            "发现 Scoop Manager 新版本 v{latest_ver}"
+                                        ))
+                                        .action("前往更新", AppCommand::OpenSettings);
+                                    } else if let Some(ref tray) = self.tray {
+                                        tray.show_balloon(
+                                            "Scoop Manager 有新版本",
+                                            &format!(
+                                                "检测到 v{latest_ver}，右键托盘或打开设置即可一键更新"
+                                            ),
+                                        );
+                                    }
+                                }
+                            } else if manual {
+                                if no_release {
+                                    ui.toast(format_args!(
+                                        "当前版本 v{APP_VERSION}（仓库暂未发布 Release）"
+                                    ));
+                                } else {
+                                    ui.toast(format_args!("当前已是最新版本 v{APP_VERSION}"))
+                                        .success();
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            self.app_update_error = Some(err.clone());
+                            if manual {
+                                ui.toast("检查软件更新失败").description(err).danger();
+                            }
+                        }
+                    }
+                }
+                WorkerMessage::AppUpdateStaged { info, result } => {
+                    self.app_update_installing = false;
+                    ui.close_toast("app_self_update");
+                    match result {
+                        Ok(staged) => {
+                            let relaunch_minimized = !is_main_window_visible();
+                            match launch_self_update_helper(&staged, relaunch_minimized) {
+                                Ok(()) => {
+                                    self.tray = None;
+                                    ui.quit();
+                                }
+                                Err(err) => {
+                                    ui.toast("启动自更新替换进程失败")
+                                        .description(err)
+                                        .danger();
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            ui.toast(format_args!("下载 v{} 更新失败", info.latest_version))
+                                .description(err)
+                                .danger();
+                        }
+                    }
+                }
+                WorkerMessage::TaskStarted { title, quiet } => {
                     self.task_running = true;
                     self.active_task_title = title.clone();
                     self.last_task_title = Some(title.clone());
@@ -395,13 +600,15 @@ impl ScoopApp {
                     self.last_failure_reason = None;
                     self.blocked_retry = None;
                     self.logs.clear();
-                    if self.settings.auto_open_tasks_on_run {
-                        self.page = NavPage::Tasks;
+                    if !quiet {
+                        if self.settings.auto_open_tasks_on_run {
+                            self.page = NavPage::Tasks;
+                        }
+                        ui.toast(format_args!("正在执行：{title}"))
+                            .key("running_task")
+                            .persistent()
+                            .action("查看输出", AppCommand::ShowTasks);
                     }
-                    ui.toast(format_args!("正在执行：{title}"))
-                        .key("running_task")
-                        .persistent()
-                        .action("查看输出", AppCommand::ShowTasks);
                 }
                 WorkerMessage::TaskOutput(line) => {
                     if self.logs.len() >= 5000 {
@@ -416,6 +623,8 @@ impl ScoopApp {
                     failure_reason,
                     blocked_by_running,
                     failed_request,
+                    quiet,
+                    was_bucket_sync,
                 } => {
                     self.task_running = false;
                     self.active_task_title.clear();
@@ -423,7 +632,79 @@ impl ScoopApp {
                     self.last_exit_code = exit_code;
                     self.last_failure_reason = failure_reason.clone();
                     ui.close_toast("running_task");
-                    if success {
+
+                    if was_bucket_sync {
+                        self.last_scoop_auto_check = Some(Instant::now());
+                    }
+
+                    if quiet {
+                        if was_bucket_sync && success {
+                            let updatable: Vec<(String, String)> = self
+                                .installed
+                                .iter()
+                                .filter(|a| a.has_update && !a.held && validate_token(&a.name))
+                                .map(|a| (a.name.clone(), a.version.clone()))
+                                .collect();
+                            if !updatable.is_empty() {
+                                let count = updatable.len();
+                                if self.settings.auto_update_scoop_packages {
+                                    let names: Vec<String> =
+                                        updatable.iter().map(|(n, _)| n.clone()).collect();
+                                    let cleanup = if self.settings.auto_cleanup_after_update {
+                                        names.clone()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    let mut args = vec!["update".into()];
+                                    args.extend(names);
+                                    let req = TaskRequest {
+                                        title: format!("后台自动更新 ({count} 个)"),
+                                        scoop_args: args,
+                                        expectation: TaskExpectation::Updated {
+                                            targets: updatable,
+                                        },
+                                        kill_apps_first: Vec::new(),
+                                        auto_shim_after_install: false,
+                                        sync_local_checkver: false,
+                                        cleanup_after_update: cleanup,
+                                        quiet: true,
+                                    };
+                                    spawn_scoop_task(
+                                        self.scoop_root.clone(),
+                                        req,
+                                        self.tx.clone(),
+                                        ui.waker(),
+                                    );
+                                } else if is_main_window_visible() {
+                                    ui.toast(format_args!("检测到 {count} 个 Scoop 软件可更新"));
+                                } else if let Some(ref tray) = self.tray {
+                                    tray.show_balloon(
+                                        "Scoop 可用更新",
+                                        &format!("检测到 {count} 个软件包有新版本，点击托盘图标查看"),
+                                    );
+                                }
+                            }
+                        } else if !was_bucket_sync && success {
+                            if is_main_window_visible() {
+                                ui.toast(format_args!("{title} 已完成"))
+                                    .success()
+                                    .action("查看输出", AppCommand::ShowTasks);
+                            } else if let Some(ref tray) = self.tray {
+                                tray.show_balloon(
+                                    "Scoop 自动更新完成",
+                                    &format!("{title} 已在后台完成"),
+                                );
+                            }
+                        } else if !was_bucket_sync
+                            && !blocked_by_running.is_empty()
+                            && is_main_window_visible()
+                        {
+                            ui.toast(format_args!(
+                                "后台自动更新已跳过正在运行的 {}",
+                                blocked_by_running.join("、")
+                            ));
+                        }
+                    } else if success {
                         ui.toast(format_args!("{title} 已完成"))
                             .success()
                             .action("查看输出", AppCommand::ShowTasks);
@@ -483,6 +764,7 @@ impl ScoopApp {
                     auto_shim_after_install: false,
                     sync_local_checkver: false,
                     cleanup_after_update: Vec::new(),
+                    quiet: false,
                 };
                 spawn_scoop_task(self.scoop_root.clone(), req, self.tx.clone(), ui.waker());
             }
@@ -511,6 +793,7 @@ impl ScoopApp {
                     auto_shim_after_install: false,
                     sync_local_checkver: false,
                     cleanup_after_update: cleanup,
+                    quiet: false,
                 };
                 spawn_scoop_task(self.scoop_root.clone(), req, self.tx.clone(), ui.waker());
             }
@@ -550,6 +833,7 @@ impl ScoopApp {
                     auto_shim_after_install: false,
                     sync_local_checkver: false,
                     cleanup_after_update: cleanup,
+                    quiet: false,
                 };
                 spawn_scoop_task(self.scoop_root.clone(), req, self.tx.clone(), ui.waker());
             }
@@ -557,6 +841,7 @@ impl ScoopApp {
                 if self.task_running {
                     return;
                 }
+                self.last_scoop_auto_check = Some(Instant::now());
                 let req = TaskRequest {
                     title: "同步 Scoop 软件源".into(),
                     scoop_args: vec!["update".into()],
@@ -565,6 +850,7 @@ impl ScoopApp {
                     auto_shim_after_install: false,
                     sync_local_checkver: self.settings.sync_local_on_refresh,
                     cleanup_after_update: Vec::new(),
+                    quiet: false,
                 };
                 spawn_scoop_task(self.scoop_root.clone(), req, self.tx.clone(), ui.waker());
             }
@@ -584,6 +870,7 @@ impl ScoopApp {
                     auto_shim_after_install: false,
                     sync_local_checkver: false,
                     cleanup_after_update: Vec::new(),
+                    quiet: false,
                 };
                 spawn_scoop_task(self.scoop_root.clone(), req, self.tx.clone(), ui.waker());
             }
@@ -605,6 +892,7 @@ impl ScoopApp {
                     auto_shim_after_install: false,
                     sync_local_checkver: false,
                     cleanup_after_update: Vec::new(),
+                    quiet: false,
                 };
                 spawn_scoop_task(self.scoop_root.clone(), req, self.tx.clone(), ui.waker());
             }
@@ -683,9 +971,38 @@ impl ScoopApp {
                         auto_shim_after_install: self.draft_auto_shim,
                         sync_local_checkver: false,
                         cleanup_after_update: Vec::new(),
+                        quiet: false,
                     };
                     spawn_scoop_task(self.scoop_root.clone(), req, self.tx.clone(), ui.waker());
                 }
+            }
+            UiAction::CheckAppUpdate { manual } => {
+                if self.app_update_checking || self.app_update_installing {
+                    return;
+                }
+                self.app_update_checking = true;
+                self.last_app_update_check = Some(Instant::now());
+                spawn_check_app_update(manual, self.tx.clone(), ui.waker());
+            }
+            UiAction::InstallAppUpdate => {
+                if self.app_update_installing {
+                    return;
+                }
+                let Some(info) = self.app_update_info.clone().filter(|i| i.has_update) else {
+                    return;
+                };
+                if info.download_url.is_none() {
+                    open_url(&info.release_url);
+                    return;
+                }
+                self.app_update_installing = true;
+                ui.toast(format_args!(
+                    "正在下载 Scoop Manager v{} 更新包…",
+                    info.latest_version
+                ))
+                .key("app_self_update")
+                .persistent();
+                spawn_stage_app_update(info, self.tx.clone(), ui.waker());
             }
         }
     }
@@ -1717,6 +2034,8 @@ impl ScoopApp {
         let mut detect_proxy = false;
         let mut startup_changed = false;
         let mut startup_minimized_changed = false;
+        let mut check_app_update_now = false;
+        let mut install_app_update_now = false;
 
         let aria2_installed = self
             .installed
@@ -1902,6 +2221,111 @@ impl ScoopApp {
                                         if ui
                                             .switch(&mut self.settings.close_to_tray, "")
                                             .disabled(!self.settings.enable_tray)
+                                            .changed()
+                                        {
+                                            save_app_needed = true;
+                                        }
+                                    });
+                                });
+                            }
+
+                            if matches("自动 更新 检测 检查 定时 频率 升级 scoop 软件 版本 release") {
+                                section_header(ui, "更新与自动更新");
+                                card_group(ui, |ui| {
+                                    ui.row().w_fill().px(14).py(12).gap(12).children(|ui| {
+                                        ui.column().w_fill().gap(2).children(|ui| {
+                                            ui.text("后台定时检测 Scoop 软件更新").font_medium();
+                                            ui.text("定期在后台同步软件源并扫描新版本，发现更新时通过提示或托盘气泡提醒")
+                                                .text_sm()
+                                                .muted();
+                                        });
+                                        if ui
+                                            .switch(&mut self.settings.auto_check_scoop_updates, "")
+                                            .changed()
+                                        {
+                                            save_app_needed = true;
+                                        }
+                                    });
+
+                                    row_divider(ui);
+
+                                    let interval_opts = [
+                                        (60u32, "每 1 小时"),
+                                        (180u32, "每 3 小时"),
+                                        (360u32, "每 6 小时"),
+                                        (720u32, "每 12 小时"),
+                                        (1440u32, "每天一次"),
+                                    ];
+                                    ui.row().w_fill().px(14).py(12).gap(12).children(|ui| {
+                                        ui.column().w_fill().gap(2).children(|ui| {
+                                            ui.text("Scoop 后台检测频率").font_medium();
+                                            ui.text("控制后台自动执行 scoop update 的间隔时间")
+                                                .text_sm()
+                                                .muted();
+                                        });
+                                        if ui
+                                            .select(
+                                                &mut self.settings.scoop_check_interval_mins,
+                                                &interval_opts,
+                                            )
+                                            .disabled(!self.settings.auto_check_scoop_updates)
+                                            .w(124)
+                                            .changed()
+                                        {
+                                            save_app_needed = true;
+                                        }
+                                    });
+
+                                    row_divider(ui);
+
+                                    ui.row().w_fill().px(14).py(12).gap(12).children(|ui| {
+                                        ui.column().w_fill().gap(2).children(|ui| {
+                                            ui.text("自动更新已装 Scoop 软件包").font_medium();
+                                            ui.text("后台发现可更新软件时自动静默升级；自动跳过已锁定和正在运行的程序")
+                                                .text_sm()
+                                                .muted();
+                                        });
+                                        if ui
+                                            .switch(
+                                                &mut self.settings.auto_update_scoop_packages,
+                                                "",
+                                            )
+                                            .disabled(!self.settings.auto_check_scoop_updates)
+                                            .changed()
+                                        {
+                                            save_app_needed = true;
+                                        }
+                                    });
+
+                                    row_divider(ui);
+
+                                    ui.row().w_fill().px(14).py(12).gap(12).children(|ui| {
+                                        ui.column().w_fill().gap(2).children(|ui| {
+                                            ui.text("自动检测 Scoop Manager 新版本").font_medium();
+                                            ui.text("启动及后台运行时检查 GitHub Releases 是否有新版本发布")
+                                                .text_sm()
+                                                .muted();
+                                        });
+                                        if ui
+                                            .switch(&mut self.settings.auto_check_app_updates, "")
+                                            .changed()
+                                        {
+                                            save_app_needed = true;
+                                        }
+                                    });
+
+                                    row_divider(ui);
+
+                                    ui.row().w_fill().px(14).py(12).gap(12).children(|ui| {
+                                        ui.column().w_fill().gap(2).children(|ui| {
+                                            ui.text("发现软件新版本时自动更新并重启").font_medium();
+                                            ui.text("下载并校验 SHA-256 后自动替换当前程序并重启（保持托盘状态）")
+                                                .text_sm()
+                                                .muted();
+                                        });
+                                        if ui
+                                            .switch(&mut self.settings.auto_install_app_updates, "")
+                                            .disabled(!self.settings.auto_check_app_updates)
                                             .changed()
                                         {
                                             save_app_needed = true;
@@ -2321,23 +2745,85 @@ impl ScoopApp {
                                     row_divider(ui);
 
                                     ui.row().w_fill().px(14).py(12).gap(12).children(|ui| {
+                                        let status_line = if self.app_update_installing {
+                                            String::from("正在下载并校验更新包，完成后将自动重启…")
+                                        } else if self.app_update_checking {
+                                            String::from("正在向 GitHub Releases 检测新版本…")
+                                        } else if let Some(ref info) = self.app_update_info {
+                                            if info.has_update {
+                                                format!(
+                                                    "发现新版本 v{}（当前 v{}），支持一键替换并重启",
+                                                    info.latest_version, info.current_version
+                                                )
+                                            } else if info.no_release_published {
+                                                format!(
+                                                    "当前 v{APP_VERSION} · 仓库暂未发布 Release 资产"
+                                                )
+                                            } else {
+                                                format!("已是最新版本 (v{APP_VERSION})")
+                                            }
+                                        } else if let Some(ref err) = self.app_update_error {
+                                            format!("检测失败：{err}")
+                                        } else {
+                                            String::from(
+                                                "基于纯 Rust 与 DEEIX-AI/cpui 构建的轻量桌面管理工具",
+                                            )
+                                        };
+                                        let has_app_update = self
+                                            .app_update_info
+                                            .as_ref()
+                                            .is_some_and(|i| i.has_update);
+                                        let can_direct_update = self
+                                            .app_update_info
+                                            .as_ref()
+                                            .is_some_and(|i| i.has_update && i.download_url.is_some());
+
                                         ui.column().w_fill().gap(2).children(|ui| {
-                                            ui.text("Scoop Manager v0.1.0").font_medium();
-                                            ui.text("基于纯 Rust 与 DEEIX-AI/cpui 构建的轻量桌面管理工具")
-                                                .text_sm()
-                                                .muted();
+                                            ui.text(format_args!("Scoop Manager v{APP_VERSION}"))
+                                                .font_medium();
+                                            ui.text(&status_line).text_sm().muted().truncate();
                                         });
-                                        if ui
-                                            .button("GitHub 仓库")
-                                            .icon(IconName::ExternalLink)
-                                            .outline()
-                                            .small()
-                                            .clicked()
-                                        {
-                                            open_url_target = Some(String::from(
-                                                "https://github.com/cyscjl/scoop-manager",
-                                            ));
-                                        }
+                                        ui.row().gap(6).children(|ui| {
+                                            if has_app_update {
+                                                let upd_label = if can_direct_update {
+                                                    "立即更新并重启"
+                                                } else {
+                                                    "前往 Releases"
+                                                };
+                                                if ui
+                                                    .button(upd_label)
+                                                    .icon(IconName::Download)
+                                                    .primary()
+                                                    .small()
+                                                    .disabled(self.app_update_installing)
+                                                    .clicked()
+                                                {
+                                                    install_app_update_now = true;
+                                                }
+                                            }
+                                            if ui
+                                                .button("检查更新")
+                                                .icon(IconName::Refresh)
+                                                .outline()
+                                                .small()
+                                                .disabled(
+                                                    self.app_update_checking
+                                                        || self.app_update_installing,
+                                                )
+                                                .clicked()
+                                            {
+                                                check_app_update_now = true;
+                                            }
+                                            if ui
+                                                .button("GitHub")
+                                                .icon(IconName::ExternalLink)
+                                                .ghost()
+                                                .small()
+                                                .clicked()
+                                            {
+                                                open_url_target = Some(APP_REPO_URL.to_owned());
+                                            }
+                                        });
                                     });
                                 });
                             }
@@ -2350,6 +2836,12 @@ impl ScoopApp {
 
         if close_requested || (scrim_resp.clicked() && !panel_clicked_inside) {
             self.settings_open = false;
+        }
+        if check_app_update_now {
+            self.apply_action(UiAction::CheckAppUpdate { manual: true }, ui);
+        }
+        if install_app_update_now {
+            self.apply_action(UiAction::InstallAppUpdate, ui);
         }
         if detect_proxy {
             match detect_windows_system_proxy() {
@@ -2456,6 +2948,7 @@ impl App for ScoopApp {
 
         self.drain_worker_messages(ui);
         self.sync_tray(ui);
+        self.tick_auto_updates(ui);
         let tray_action = self.drain_tray_commands(ui);
 
         let focus_search = ui.action(AppCommand::FocusSearch);
@@ -2595,7 +3088,12 @@ impl App for ScoopApp {
 
                         ui.spacer();
 
-                        if self.task_running {
+                        if self.app_update_installing {
+                            ui.row().gap(6).px(8).children(|ui| {
+                                ui.spinner().size(14);
+                                ui.text("正在更新软件…").text_sm().muted();
+                            });
+                        } else if self.task_running {
                             ui.row().gap(6).px(8).children(|ui| {
                                 ui.spinner().size(14);
                                 ui.text(&self.active_task_title).text_sm().muted();
@@ -2605,6 +3103,26 @@ impl App for ScoopApp {
                                 ui.spinner().size(14);
                                 ui.text("扫描索引中…").text_sm().muted();
                             });
+                        }
+
+                        let available_app_ver = self
+                            .app_update_info
+                            .as_ref()
+                            .filter(|i| i.has_update)
+                            .map(|i| i.latest_version.clone());
+                        if let Some(ref new_ver) = available_app_ver {
+                            if ui
+                                .button(format!("新版本 v{new_ver}"))
+                                .icon(IconName::Download)
+                                .primary()
+                                .small()
+                                .disabled(self.app_update_installing)
+                                .tooltip("点击查看并更新 Scoop Manager")
+                                .clicked()
+                            {
+                                self.open_settings();
+                                self.settings_tab = SettingsTab::Releases;
+                            }
                         }
 
                         if self.page == NavPage::Installed {

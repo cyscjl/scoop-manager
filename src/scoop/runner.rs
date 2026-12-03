@@ -9,6 +9,7 @@ use cpui::Waker;
 use super::models::{LogLine, ScoopSnapshot, TaskExpectation, TaskRequest, WorkerMessage};
 use super::release_parser::{enrich_installed_manifest_bins, fetch_and_parse_release};
 use super::scanner::load_snapshot;
+use crate::updater::{check_app_update, download_and_stage_update, AppUpdateInfo};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -254,6 +255,22 @@ pub fn spawn_parse_release(raw_url: String, tx: Sender<WorkerMessage>, waker: Wa
     });
 }
 
+pub fn spawn_check_app_update(manual: bool, tx: Sender<WorkerMessage>, waker: Waker) {
+    std::thread::spawn(move || {
+        let result = check_app_update();
+        let _ = tx.send(WorkerMessage::AppUpdateChecked { manual, result });
+        waker.wake();
+    });
+}
+
+pub fn spawn_stage_app_update(info: AppUpdateInfo, tx: Sender<WorkerMessage>, waker: Waker) {
+    std::thread::spawn(move || {
+        let result = download_and_stage_update(&info);
+        let _ = tx.send(WorkerMessage::AppUpdateStaged { info, result });
+        waker.wake();
+    });
+}
+
 fn build_ps_script(request: &TaskRequest) -> String {
     let mut parts = vec![
         String::from("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8"),
@@ -292,8 +309,12 @@ pub fn spawn_scoop_task(
 ) {
     std::thread::spawn(move || {
         let title = request.title.clone();
+        let quiet = request.quiet;
+        let was_bucket_sync = request.scoop_args.len() == 1
+            && request.scoop_args[0].eq_ignore_ascii_case("update");
         let _ = tx.send(WorkerMessage::TaskStarted {
             title: title.clone(),
+            quiet,
         });
         let cmd_preview = format!("scoop {}", request.scoop_args.join(" "));
         let _ = tx.send(WorkerMessage::TaskOutput(LogLine {
@@ -344,6 +365,8 @@ pub fn spawn_scoop_task(
                     failure_reason: Some(reason),
                     blocked_by_running: Vec::new(),
                     failed_request: Some(request),
+                    quiet,
+                    was_bucket_sync,
                 });
                 waker.wake();
                 return;
@@ -522,6 +545,8 @@ pub fn spawn_scoop_task(
             failure_reason: outcome.failure_reason,
             blocked_by_running: outcome.blocked_by_running,
             failed_request: if outcome.success { None } else { Some(request) },
+            quiet,
+            was_bucket_sync,
         });
         waker.wake();
     });

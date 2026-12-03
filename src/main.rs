@@ -5,8 +5,10 @@ use scoop_manager::app::{AppCommand, ScoopApp};
 use scoop_manager::icon::app_icon_bitmap;
 use scoop_manager::settings::load_app_settings;
 use scoop_manager::theme::build_themes;
+use scoop_manager::updater::cleanup_old_executable;
 
 fn main() -> Result<(), cpui::Error> {
+    cleanup_old_executable();
     let start_minimized = std::env::args().any(|a| a == "--minimized" || a == "-m");
     let settings = load_app_settings();
     let (light, dark) = build_themes(&settings);
