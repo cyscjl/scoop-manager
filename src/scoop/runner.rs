@@ -74,6 +74,24 @@ pub fn is_error_output_line(line: &str) -> bool {
         || trimmed.contains("Running process detected, skip updating")
 }
 
+pub fn normalize_task_output_line(
+    line: &str,
+    was_bucket_sync: bool,
+    sync_local_checkver: bool,
+) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("'local' is not a git repository. Skipped.") {
+        if was_bucket_sync && !sync_local_checkver {
+            return Some(String::from("local 为本地软件源，已跳过 Git 同步"));
+        }
+        return None;
+    }
+    Some(line.to_owned())
+}
+
 fn extract_quoted_running_app(line: &str) -> Option<String> {
     let marker = "instances of ";
     let idx = line.find(marker)?;
@@ -312,6 +330,7 @@ pub fn spawn_scoop_task(
         let quiet = request.quiet;
         let was_bucket_sync = request.scoop_args.len() == 1
             && request.scoop_args[0].eq_ignore_ascii_case("update");
+        let sync_local_checkver = request.sync_local_checkver;
         let _ = tx.send(WorkerMessage::TaskStarted {
             title: title.clone(),
             quiet,
@@ -389,12 +408,16 @@ pub fn spawn_scoop_task(
                         if let Ok(mut guard) = cap_out.lock() {
                             guard.push(clean.clone());
                         }
-                        let is_err = is_error_output_line(&clean);
-                        let _ = tx_out.send(WorkerMessage::TaskOutput(LogLine {
-                            text: clean,
-                            is_err,
-                        }));
-                        waker_out.wake();
+                        if let Some(display) =
+                            normalize_task_output_line(&clean, was_bucket_sync, sync_local_checkver)
+                        {
+                            let is_err = is_error_output_line(&display);
+                            let _ = tx_out.send(WorkerMessage::TaskOutput(LogLine {
+                                text: display,
+                                is_err,
+                            }));
+                            waker_out.wake();
+                        }
                     }
                 }
             }
@@ -665,5 +688,21 @@ mod tests {
         let outcome = evaluate_task_outcome(true, &lines, &exp, &snap);
         assert!(outcome.success);
         assert!(outcome.failure_reason.is_none());
+    }
+
+    #[test]
+    fn normalize_task_output_handles_local_non_git_bucket_notice() {
+        let notice = "'local' is not a git repository. Skipped.";
+        assert_eq!(normalize_task_output_line(notice, true, true), None);
+        assert_eq!(normalize_task_output_line(notice, false, false), None);
+        assert_eq!(
+            normalize_task_output_line(notice, true, false).as_deref(),
+            Some("local 为本地软件源，已跳过 Git 同步")
+        );
+        assert_eq!(
+            normalize_task_output_line("'other' is not a git repository. Skipped.", true, true)
+                .as_deref(),
+            Some("'other' is not a git repository. Skipped.")
+        );
     }
 }
