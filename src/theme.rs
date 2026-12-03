@@ -1,10 +1,20 @@
 use cpui::{BaseColor, Color, Style, Theme, Ui};
 
-pub fn winc_dark_theme() -> Theme {
-    let base = Theme::dark()
+use crate::settings::AppSettings;
+
+pub fn build_dark_theme(settings: &AppSettings) -> Theme {
+    let mut base = Theme::dark()
         .with_base_color(BaseColor::Slate)
-        .with_accent(Color::hex(0x4c8bf5))
+        .with_accent(settings.accent.color())
         .with_radius(8.0);
+    if settings.compact {
+        base = base.compact();
+    }
+    let motion = if settings.enable_motion {
+        base.motion
+    } else {
+        0.0
+    };
 
     Theme {
         background: Color::hex(0x181a1f),
@@ -17,15 +27,35 @@ pub fn winc_dark_theme() -> Theme {
         secondary: Color::hex(0x2b303b),
         secondary_foreground: Color::hex(0xe5e7eb),
         radius_lg: 10.0,
+        motion,
         ..base
     }
 }
 
-pub fn winc_light_theme() -> Theme {
-    Theme::light()
+pub fn build_light_theme(settings: &AppSettings) -> Theme {
+    let mut base = Theme::light()
         .with_base_color(BaseColor::Slate)
-        .with_accent(Color::hex(0x3b82f6))
-        .with_radius(8.0)
+        .with_accent(settings.accent.light_color())
+        .with_radius(8.0);
+    if settings.compact {
+        base = base.compact();
+    }
+    if !settings.enable_motion {
+        base.motion = 0.0;
+    }
+    base
+}
+
+pub fn build_themes(settings: &AppSettings) -> (Theme, Theme) {
+    (build_light_theme(settings), build_dark_theme(settings))
+}
+
+pub fn winc_dark_theme() -> Theme {
+    build_dark_theme(&AppSettings::default())
+}
+
+pub fn winc_light_theme() -> Theme {
+    build_light_theme(&AppSettings::default())
 }
 
 pub fn content_bg(t: &Theme) -> Color {

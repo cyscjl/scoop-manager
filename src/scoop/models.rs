@@ -152,6 +152,7 @@ pub struct TaskRequest {
     pub kill_apps_first: Vec<String>,
     pub auto_shim_after_install: bool,
     pub sync_local_checkver: bool,
+    pub cleanup_after_update: Vec<String>,
 }
 
 #[derive(Debug)]

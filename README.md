@@ -32,3 +32,8 @@ cargo build --release
 ```
 
 编译产物位于 `target\release\scoop-manager.exe`。
+
+## 协议与链接
+
+- 开源协议：[MIT License](https://github.com/cyscjl/agy-colab-panel/blob/main/LICENSE)
+- 友情链接：[LINUX DO](https://linux.do/) - 新的理想型社区

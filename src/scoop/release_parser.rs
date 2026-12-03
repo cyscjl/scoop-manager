@@ -435,6 +435,34 @@ fn read_github_token() -> Option<String> {
         .map(str::to_owned)
 }
 
+fn read_scoop_proxy() -> Option<String> {
+    let profile = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
+    let cfg_path = PathBuf::from(profile)
+        .join(".config")
+        .join("scoop")
+        .join("config.json");
+    let raw = fs::read_to_string(cfg_path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let proxy = val.get("proxy").and_then(|v| v.as_str())?.trim();
+    if proxy.is_empty()
+        || proxy.eq_ignore_ascii_case("none")
+        || proxy.eq_ignore_ascii_case("default")
+    {
+        return None;
+    }
+    if proxy.starts_with("http://")
+        || proxy.starts_with("https://")
+        || proxy.starts_with("socks5://")
+        || proxy.starts_with("socks5h://")
+    {
+        Some(proxy.to_owned())
+    } else if !proxy.contains('@') {
+        Some(format!("http://{proxy}"))
+    } else {
+        None
+    }
+}
+
 fn http_get(url: &str, extra_headers: &[(&str, &str)]) -> Result<String, String> {
     let mut cmd = Command::new("curl.exe");
     cmd.args([
@@ -447,6 +475,9 @@ fn http_get(url: &str, extra_headers: &[(&str, &str)]) -> Result<String, String>
         "-H",
         "User-Agent: scoop-manager/0.1",
     ]);
+    if let Some(proxy) = read_scoop_proxy() {
+        cmd.arg("-x").arg(proxy);
+    }
     for (k, v) in extra_headers {
         cmd.arg("-H").arg(format!("{k}: {v}"));
     }
@@ -482,8 +513,11 @@ fn resolve_effective_url(url: &str) -> Result<String, String> {
         "%{url_effective}",
         "-H",
         "User-Agent: scoop-manager/0.1",
-        url,
     ]);
+    if let Some(proxy) = read_scoop_proxy() {
+        cmd.arg("-x").arg(proxy);
+    }
+    cmd.arg(url);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 

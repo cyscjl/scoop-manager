@@ -456,7 +456,7 @@ pub fn spawn_scoop_task(
             }
         }
 
-        let post_snapshot = load_snapshot(&scoop_root);
+        let mut post_snapshot = load_snapshot(&scoop_root);
         let lines_snapshot = captured
             .lock()
             .map(|g| g.clone())
@@ -467,6 +467,52 @@ pub fn spawn_scoop_task(
             &request.expectation,
             &post_snapshot,
         );
+
+        if outcome.success && !request.cleanup_after_update.is_empty() {
+            let valid_cleanup: Vec<String> = request
+                .cleanup_after_update
+                .iter()
+                .filter(|n| validate_token(n))
+                .cloned()
+                .collect();
+            if !valid_cleanup.is_empty() {
+                let joined = valid_cleanup.join(" ");
+                let _ = tx.send(WorkerMessage::TaskOutput(LogLine {
+                    text: format!("> 自动清理旧版本: scoop cleanup {joined}"),
+                    is_err: false,
+                }));
+                waker.wake();
+
+                let cleanup_script = format!(
+                    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; scoop cleanup {joined}"
+                );
+                let mut cleanup_cmd = Command::new(find_powershell());
+                cleanup_cmd
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-Command",
+                        &cleanup_script,
+                    ])
+                    .env("SCOOP", &scoop_root);
+                #[cfg(windows)]
+                cleanup_cmd.creation_flags(CREATE_NO_WINDOW);
+                if let Ok(out) = cleanup_cmd.output() {
+                    for line in String::from_utf8_lossy(&out.stdout).lines() {
+                        let clean = strip_ansi(line);
+                        if !clean.is_empty() {
+                            let _ = tx.send(WorkerMessage::TaskOutput(LogLine {
+                                text: clean,
+                                is_err: false,
+                            }));
+                        }
+                    }
+                }
+                post_snapshot = load_snapshot(&scoop_root);
+            }
+        }
 
         let _ = tx.send(WorkerMessage::SnapshotReady(post_snapshot));
         let _ = tx.send(WorkerMessage::TaskFinished {

@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use cpui::{App, Appearance, IconName, Side, Style, Ui};
+use cpui::{App, IconName, Key, Place, Side, Style, Ui, Window};
 
 use crate::scoop::models::{
     BucketApp, CachedBucketEntry, InstalledApp, LogLine, TaskExpectation, TaskRequest,
@@ -15,14 +15,32 @@ use crate::scoop::runner::{
     open_directory, open_url, spawn_parse_release, spawn_scan, spawn_scoop_task, validate_token,
 };
 use crate::scoop::scanner::{resolve_scoop_root, search_bucket_entries};
-use crate::theme::{card_group, content_bg, row_divider, section_header};
+use crate::settings::{
+    detect_windows_system_proxy, is_startup_enabled, load_scoop_cli_config, save_app_settings,
+    save_scoop_cli_config, scoop_config_path, set_startup_enabled, settings_dir,
+    settings_file_path, AccentPreset, AppAppearance, AppSettings, ScoopCliConfig,
+};
+use crate::theme::{build_themes, card_group, content_bg, row_divider, section_header};
+use crate::tray::{
+    capture_main_window, hide_main_window, hide_main_window_if_visible, is_force_quit_requested,
+    wake_when_main_window_visible, TrayCommand, TrayController,
+};
 
 cpui::actions! {
     pub enum AppCommand {
         FocusSearch = "focus_search",
         Refresh = "refresh",
         ShowTasks = "show_tasks",
+        OpenSettings = "open_settings",
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    General,
+    Appearance,
+    Scoop,
+    Releases,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,7 +87,12 @@ enum UiAction {
 
 pub struct ScoopApp {
     page: NavPage,
-    dark_mode: bool,
+    settings: AppSettings,
+    settings_open: bool,
+    settings_tab: SettingsTab,
+    settings_search: String,
+    settings_root_input: String,
+    scoop_cli_cfg: ScoopCliConfig,
     initialized: bool,
 
     scoop_root: PathBuf,
@@ -116,6 +139,13 @@ pub struct ScoopApp {
 
     tx: Sender<WorkerMessage>,
     rx: Receiver<WorkerMessage>,
+
+    tray_runtime_allowed: bool,
+    pending_start_minimized: bool,
+    start_minimized_watcher_spawned: bool,
+    tray: Option<TrayController>,
+    tray_tx: Sender<TrayCommand>,
+    tray_rx: Receiver<TrayCommand>,
 }
 
 impl Default for ScoopApp {
@@ -126,11 +156,40 @@ impl Default for ScoopApp {
 
 impl ScoopApp {
     pub fn new() -> Self {
+        let mut app = Self::with_settings_and_args(AppSettings::default(), false);
+        app.tray_runtime_allowed = false;
+        app
+    }
+
+    pub fn with_settings(settings: AppSettings) -> Self {
+        Self::with_settings_and_args(settings, false)
+    }
+
+    pub fn with_settings_and_args(mut settings: AppSettings, start_minimized: bool) -> Self {
+        if start_minimized {
+            settings.enable_tray = true;
+        }
         let (tx, rx) = mpsc::channel();
-        let scoop_root = resolve_scoop_root();
+        let (tray_tx, tray_rx) = mpsc::channel();
+        let scoop_root = if !settings.scoop_root_override.trim().is_empty() {
+            PathBuf::from(settings.scoop_root_override.trim())
+        } else {
+            resolve_scoop_root()
+        };
+        let settings_root_input = settings.scoop_root_override.clone();
+        let draft_auto_shim = settings.default_auto_shim;
+        let draft_autoupdate = settings.default_autoupdate;
+        let uninstall_purge = settings.default_purge_uninstall;
+        let logs_newest_first = settings.default_logs_newest_first;
+
         Self {
             page: NavPage::Installed,
-            dark_mode: true,
+            settings,
+            settings_open: false,
+            settings_tab: SettingsTab::General,
+            settings_search: String::new(),
+            settings_root_input,
+            scoop_cli_cfg: ScoopCliConfig::default(),
             initialized: false,
             scoop_root,
             last_update: None,
@@ -149,7 +208,7 @@ impl ScoopApp {
             search_results: Vec::new(),
             detail_app: None,
             uninstall_target: None,
-            uninstall_purge: false,
+            uninstall_purge,
             git_url_input: String::new(),
             parsing_release: false,
             git_parse_error: None,
@@ -157,8 +216,8 @@ impl ScoopApp {
             draft_app_name: String::new(),
             draft_asset_idx: 0,
             draft_custom_bin: String::new(),
-            draft_auto_shim: true,
-            draft_autoupdate: true,
+            draft_auto_shim,
+            draft_autoupdate,
             task_running: false,
             active_task_title: String::new(),
             last_task_title: None,
@@ -167,10 +226,99 @@ impl ScoopApp {
             last_failure_reason: None,
             blocked_retry: None,
             logs: Vec::new(),
-            logs_newest_first: false,
+            logs_newest_first,
             tx,
             rx,
+            tray_runtime_allowed: true,
+            pending_start_minimized: start_minimized,
+            start_minimized_watcher_spawned: false,
+            tray: None,
+            tray_tx,
+            tray_rx,
         }
+    }
+
+    fn sync_tray(&mut self, ui: &mut Ui<'_>) {
+        if !self.tray_runtime_allowed {
+            return;
+        }
+        capture_main_window();
+        if self.settings.enable_tray {
+            if self.tray.is_none() {
+                self.tray = TrayController::start(self.tray_tx.clone(), ui.waker());
+            }
+            if let Some(ref tray) = self.tray {
+                let updatable = self.installed.iter().filter(|a| a.has_update).count();
+                let active = if self.task_running {
+                    Some(self.active_task_title.as_str())
+                } else {
+                    None
+                };
+                tray.update_status(updatable, active);
+            }
+        } else if self.tray.is_some() {
+            self.tray = None;
+        }
+        if self.pending_start_minimized {
+            if hide_main_window_if_visible() {
+                self.pending_start_minimized = false;
+            } else if !self.start_minimized_watcher_spawned {
+                self.start_minimized_watcher_spawned = true;
+                wake_when_main_window_visible(ui.waker());
+            }
+        }
+    }
+
+    fn drain_tray_commands(&mut self, ui: &mut Ui<'_>) -> Option<UiAction> {
+        let mut action = None;
+        while let Ok(cmd) = self.tray_rx.try_recv() {
+            match cmd {
+                TrayCommand::ShowWindow => {}
+                TrayCommand::OpenUpdates => {
+                    self.settings_open = false;
+                    self.page = NavPage::Updates;
+                }
+                TrayCommand::SyncBuckets => {
+                    self.settings_open = false;
+                    self.page = NavPage::Updates;
+                    action = Some(UiAction::RefreshBuckets);
+                }
+                TrayCommand::OpenGitInstall => {
+                    self.settings_open = false;
+                    self.page = NavPage::GitInstall;
+                }
+                TrayCommand::OpenSettings => {
+                    self.open_settings();
+                }
+                TrayCommand::Quit => {
+                    self.tray = None;
+                    ui.quit();
+                }
+            }
+        }
+        action
+    }
+
+    pub fn open_settings(&mut self) {
+        self.settings_open = true;
+        self.settings_root_input = self.settings.scoop_root_override.clone();
+        self.scoop_cli_cfg = load_scoop_cli_config();
+        if self.tray_runtime_allowed {
+            self.settings.launch_at_startup = is_startup_enabled();
+        }
+    }
+
+    fn persist_settings(&self, ui: &mut Ui<'_>) {
+        if let Err(err) = save_app_settings(&self.settings) {
+            ui.toast(err).danger();
+        }
+    }
+
+    fn apply_theme_and_save(&self, ui: &mut Ui<'_>) {
+        let (light, dark) = build_themes(&self.settings);
+        ui.set_themes(light, dark);
+        ui.set_appearance(self.settings.appearance.to_cpui());
+        self.persist_settings(ui);
     }
 
     pub fn active_page(&self) -> NavPage {
@@ -226,8 +374,9 @@ impl ScoopApp {
                             self.draft_app_name = parsed.suggested_name.clone();
                             self.draft_asset_idx = 0;
                             self.draft_custom_bin.clear();
-                            self.draft_auto_shim = true;
-                            self.draft_autoupdate = parsed.supports_github_autoupdate;
+                            self.draft_auto_shim = self.settings.default_auto_shim;
+                            self.draft_autoupdate =
+                                self.settings.default_autoupdate && parsed.supports_github_autoupdate;
                             self.git_parse_error = None;
                             self.parsed_release = Some(parsed);
                         }
@@ -246,6 +395,9 @@ impl ScoopApp {
                     self.last_failure_reason = None;
                     self.blocked_retry = None;
                     self.logs.clear();
+                    if self.settings.auto_open_tasks_on_run {
+                        self.page = NavPage::Tasks;
+                    }
                     ui.toast(format_args!("正在执行：{title}"))
                         .key("running_task")
                         .persistent()
@@ -330,6 +482,7 @@ impl ScoopApp {
                     kill_apps_first: Vec::new(),
                     auto_shim_after_install: false,
                     sync_local_checkver: false,
+                    cleanup_after_update: Vec::new(),
                 };
                 spawn_scoop_task(self.scoop_root.clone(), req, self.tx.clone(), ui.waker());
             }
@@ -343,6 +496,11 @@ impl ScoopApp {
                     .find(|a| a.name.eq_ignore_ascii_case(&name))
                     .map(|a| a.version.clone())
                     .unwrap_or_default();
+                let cleanup = if self.settings.auto_cleanup_after_update {
+                    vec![name.clone()]
+                } else {
+                    Vec::new()
+                };
                 let req = TaskRequest {
                     title: format!("更新 {name}"),
                     scoop_args: vec!["update".into(), name.clone()],
@@ -352,6 +510,7 @@ impl ScoopApp {
                     kill_apps_first: Vec::new(),
                     auto_shim_after_install: false,
                     sync_local_checkver: false,
+                    cleanup_after_update: cleanup,
                 };
                 spawn_scoop_task(self.scoop_root.clone(), req, self.tx.clone(), ui.waker());
             }
@@ -375,6 +534,11 @@ impl ScoopApp {
                         (name.clone(), old_ver)
                     })
                     .collect();
+                let cleanup = if self.settings.auto_cleanup_after_update {
+                    valid.clone()
+                } else {
+                    Vec::new()
+                };
                 let count = valid.len();
                 let mut args = vec!["update".into()];
                 args.extend(valid);
@@ -385,6 +549,7 @@ impl ScoopApp {
                     kill_apps_first: Vec::new(),
                     auto_shim_after_install: false,
                     sync_local_checkver: false,
+                    cleanup_after_update: cleanup,
                 };
                 spawn_scoop_task(self.scoop_root.clone(), req, self.tx.clone(), ui.waker());
             }
@@ -398,7 +563,8 @@ impl ScoopApp {
                     expectation: TaskExpectation::None,
                     kill_apps_first: Vec::new(),
                     auto_shim_after_install: false,
-                    sync_local_checkver: true,
+                    sync_local_checkver: self.settings.sync_local_on_refresh,
+                    cleanup_after_update: Vec::new(),
                 };
                 spawn_scoop_task(self.scoop_root.clone(), req, self.tx.clone(), ui.waker());
             }
@@ -417,6 +583,7 @@ impl ScoopApp {
                     kill_apps_first: Vec::new(),
                     auto_shim_after_install: false,
                     sync_local_checkver: false,
+                    cleanup_after_update: Vec::new(),
                 };
                 spawn_scoop_task(self.scoop_root.clone(), req, self.tx.clone(), ui.waker());
             }
@@ -437,6 +604,7 @@ impl ScoopApp {
                     kill_apps_first: Vec::new(),
                     auto_shim_after_install: false,
                     sync_local_checkver: false,
+                    cleanup_after_update: Vec::new(),
                 };
                 spawn_scoop_task(self.scoop_root.clone(), req, self.tx.clone(), ui.waker());
             }
@@ -448,7 +616,7 @@ impl ScoopApp {
             }
             UiAction::PromptUninstall(name) => {
                 self.uninstall_target = Some(name);
-                self.uninstall_purge = false;
+                self.uninstall_purge = self.settings.default_purge_uninstall;
                 ui.open_dialog("uninstall_confirm");
             }
             UiAction::GoToDiscoverWithQuery(q) => {
@@ -514,6 +682,7 @@ impl ScoopApp {
                         kill_apps_first: Vec::new(),
                         auto_shim_after_install: self.draft_auto_shim,
                         sync_local_checkver: false,
+                        cleanup_after_update: Vec::new(),
                     };
                     spawn_scoop_task(self.scoop_root.clone(), req, self.tx.clone(), ui.waker());
                 }
@@ -1522,6 +1691,759 @@ impl ScoopApp {
 
         pending
     }
+
+    fn render_settings_modal(&mut self, ui: &mut Ui<'_>) {
+        if self.settings_open && ui.key_pressed(Key::Escape) {
+            self.settings_open = false;
+        }
+        let shown = ui.animate("settings_modal", if self.settings_open { 1.0 } else { 0.0 });
+        if shown <= 0.0 {
+            return;
+        }
+
+        let t = ui.theme();
+        let (win_w, win_h) = ui.window_size();
+        let modal_w = (win_w - 64.0).clamp(580.0, 780.0);
+        let modal_h = (win_h - 64.0).clamp(400.0, 540.0);
+
+        let mut close_requested = false;
+        let mut save_app_needed = false;
+        let mut apply_theme_needed = false;
+        let mut rescan_root: Option<PathBuf> = None;
+        let mut save_scoop_cfg = false;
+        let mut open_dir_target: Option<PathBuf> = None;
+        let mut open_url_target: Option<String> = None;
+        let mut reset_defaults = false;
+        let mut detect_proxy = false;
+        let mut startup_changed = false;
+        let mut startup_minimized_changed = false;
+
+        let aria2_installed = self
+            .installed
+            .iter()
+            .any(|a| a.name.eq_ignore_ascii_case("aria2"));
+        let settings_path_str = settings_file_path().display().to_string();
+        let scoop_cfg_dir = scoop_config_path()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+
+        let search_q = self.settings_search.trim().to_ascii_lowercase();
+        let searching = !search_q.is_empty();
+        let matches = |keywords: &str| -> bool {
+            !searching || keywords.to_ascii_lowercase().contains(&search_q)
+        };
+
+        let scrim = ui
+            .overlay(Place::Fill)
+            .center()
+            .bg(t.scrim)
+            .opacity(shown);
+
+        let (panel_clicked_inside, scrim_resp) = scrim.children_with_response(|ui| {
+            let modal_style = Style::row()
+                .w(modal_w)
+                .h(modal_h)
+                .items_stretch()
+                .bg(content_bg(&t))
+                .border(1, t.border_strong)
+                .rounded(12)
+                .shadow(40, 16, t.shadow)
+                .overflow_hidden();
+
+            let (_, panel_resp) = ui.container(modal_style).children_with_response(|ui| {
+                // 设置左侧栏（仿 Winc 设置弹窗：顶部搜索 + 分类列表）
+                ui.column()
+                    .w(188)
+                    .h_fill()
+                    .p(12)
+                    .gap(8)
+                    .bg(t.background)
+                    .children(|ui| {
+                        ui.text_input(&mut self.settings_search)
+                            .placeholder("搜索设置")
+                            .icon(IconName::Search)
+                            .clearable();
+
+                        ui.column().w_fill().gap(2).pt(2).children(|ui| {
+                            ui.sidebar_item(&mut self.settings_tab, SettingsTab::General, "通用")
+                                .icon(IconName::Settings);
+                            ui.sidebar_item(
+                                &mut self.settings_tab,
+                                SettingsTab::Appearance,
+                                "外观",
+                            )
+                            .icon(IconName::Contrast);
+                            ui.sidebar_item(
+                                &mut self.settings_tab,
+                                SettingsTab::Scoop,
+                                "Scoop 与网络",
+                            )
+                            .icon(IconName::Globe);
+                            ui.sidebar_item(
+                                &mut self.settings_tab,
+                                SettingsTab::Releases,
+                                "链接安装与关于",
+                            )
+                            .icon(IconName::Info);
+                        });
+                    });
+
+                ui.container(Style::default().w(1).h_fill().bg(t.border));
+
+                // 设置右侧内容区
+                ui.column().fill().bg(content_bg(&t)).children(|ui| {
+                    let tab_title = if searching {
+                        "搜索结果"
+                    } else {
+                        match self.settings_tab {
+                            SettingsTab::General => "通用",
+                            SettingsTab::Appearance => "外观",
+                            SettingsTab::Scoop => "Scoop 与网络",
+                            SettingsTab::Releases => "链接安装与关于",
+                        }
+                    };
+
+                    ui.row().w_fill().h(48).px(20).gap(8).children(|ui| {
+                        ui.text("设置").muted();
+                        ui.icon(IconName::ChevronRight)
+                            .size(14)
+                            .text_color(t.muted_foreground);
+                        ui.text(tab_title).font_medium();
+                        ui.spacer();
+                        if ui
+                            .button("关闭")
+                            .icon(IconName::Close)
+                            .icon_only()
+                            .ghost()
+                            .small()
+                            .tooltip("关闭 (Esc)")
+                            .clicked()
+                        {
+                            close_requested = true;
+                        }
+                    });
+
+                    row_divider(ui);
+
+                    ui.scroll().fill().px(20).py(12).gap(6).children(|ui| {
+                        let show_general = searching || self.settings_tab == SettingsTab::General;
+                        let show_appearance =
+                            searching || self.settings_tab == SettingsTab::Appearance;
+                        let show_scoop = searching || self.settings_tab == SettingsTab::Scoop;
+                        let show_releases =
+                            searching || self.settings_tab == SettingsTab::Releases;
+
+                        // ===== 通用 =====
+                        if show_general {
+                            if matches("开机 自启动 启动 startup 静默 最小化 后台 登录 注册表") {
+                                section_header(ui, "开机自启动");
+                                card_group(ui, |ui| {
+                                    ui.row().w_fill().px(14).py(12).gap(12).children(|ui| {
+                                        ui.column().w_fill().gap(2).children(|ui| {
+                                            ui.text("登录 Windows 时自动启动").font_medium();
+                                            ui.text("写入当前用户启动项 (HKCU\\...\\Run)，无需管理员权限")
+                                                .text_sm()
+                                                .muted();
+                                        });
+                                        if ui
+                                            .switch(&mut self.settings.launch_at_startup, "")
+                                            .changed()
+                                        {
+                                            startup_changed = true;
+                                        }
+                                    });
+
+                                    row_divider(ui);
+
+                                    ui.row().w_fill().px(14).py(12).gap(12).children(|ui| {
+                                        ui.column().w_fill().gap(2).children(|ui| {
+                                            ui.text("开机时静默最小化到状态栏").font_medium();
+                                            ui.text("自启动时不弹出主窗口，直接驻留在右下角系统托盘 (--minimized)")
+                                                .text_sm()
+                                                .muted();
+                                        });
+                                        if ui
+                                            .switch(&mut self.settings.start_minimized_to_tray, "")
+                                            .disabled(!self.settings.launch_at_startup)
+                                            .changed()
+                                        {
+                                            startup_minimized_changed = true;
+                                        }
+                                    });
+                                });
+                            }
+
+                            if matches("状态栏 托盘 tray 后台 隐藏 关闭 最小化 托管") {
+                                section_header(ui, "状态栏托管（系统托盘）");
+                                card_group(ui, |ui| {
+                                    ui.row().w_fill().px(14).py(12).gap(12).children(|ui| {
+                                        ui.column().w_fill().gap(2).children(|ui| {
+                                            ui.text("启用状态栏托盘图标").font_medium();
+                                            ui.text("在 Windows 右下角任务栏常驻图标，左键呼出窗口，右键快捷操作")
+                                                .text_sm()
+                                                .muted();
+                                        });
+                                        if ui
+                                            .switch(&mut self.settings.enable_tray, "")
+                                            .changed()
+                                        {
+                                            save_app_needed = true;
+                                        }
+                                    });
+
+                                    row_divider(ui);
+
+                                    ui.row().w_fill().px(14).py(12).gap(12).children(|ui| {
+                                        ui.column().w_fill().gap(2).children(|ui| {
+                                            ui.text("点击关闭按钮时最小化到状态栏").font_medium();
+                                            ui.text("开启后点窗口 × 仅隐藏到托盘后台运行；通过托盘右键菜单可彻底退出")
+                                                .text_sm()
+                                                .muted();
+                                        });
+                                        if ui
+                                            .switch(&mut self.settings.close_to_tray, "")
+                                            .disabled(!self.settings.enable_tray)
+                                            .changed()
+                                        {
+                                            save_app_needed = true;
+                                        }
+                                    });
+                                });
+                            }
+
+                            if matches("scoop 根目录 路径 同步 local 更新 清理 cleanup 旧版本") {
+                                section_header(ui, "目录与同步");
+                                card_group(ui, |ui| {
+                                    ui.row().w_fill().px(14).py(12).gap(12).children(|ui| {
+                                        ui.column().w_fill().gap(2).children(|ui| {
+                                            ui.text("Scoop 根目录路径").font_medium();
+                                            ui.text(format_args!(
+                                                "留空自动探测；当前生效：{}",
+                                                self.scoop_root.display()
+                                            ))
+                                            .text_sm()
+                                            .muted()
+                                            .truncate();
+                                        });
+                                        ui.row().gap(6).children(|ui| {
+                                            ui.text_input(&mut self.settings_root_input)
+                                                .placeholder("自动检测")
+                                                .w(150);
+                                            if ui.button("应用").outline().small().clicked() {
+                                                let trimmed =
+                                                    self.settings_root_input.trim().to_owned();
+                                                let next = if trimmed.is_empty() {
+                                                    resolve_scoop_root()
+                                                } else {
+                                                    PathBuf::from(&trimmed)
+                                                };
+                                                self.settings.scoop_root_override = trimmed;
+                                                save_app_needed = true;
+                                                rescan_root = Some(next);
+                                            }
+                                        });
+                                    });
+
+                                    row_divider(ui);
+
+                                    ui.row().w_fill().px(14).py(12).gap(12).children(|ui| {
+                                        ui.column().w_fill().gap(2).children(|ui| {
+                                            ui.text("同步软件源时检查 local 源更新").font_medium();
+                                            ui.text("点击「同步软件源」时自动执行 checkver.ps1 更新 local 源清单")
+                                                .text_sm()
+                                                .muted();
+                                        });
+                                        if ui
+                                            .switch(&mut self.settings.sync_local_on_refresh, "")
+                                            .changed()
+                                        {
+                                            save_app_needed = true;
+                                        }
+                                    });
+
+                                    row_divider(ui);
+
+                                    ui.row().w_fill().px(14).py(12).gap(12).children(|ui| {
+                                        ui.column().w_fill().gap(2).children(|ui| {
+                                            ui.text("更新后自动清理旧版本").font_medium();
+                                            ui.text("软件包更新成功后自动运行 scoop cleanup 释放磁盘空间")
+                                                .text_sm()
+                                                .muted();
+                                        });
+                                        if ui
+                                            .switch(
+                                                &mut self.settings.auto_cleanup_after_update,
+                                                "",
+                                            )
+                                            .changed()
+                                        {
+                                            save_app_needed = true;
+                                        }
+                                    });
+                                });
+                            }
+
+                            if matches("卸载 持久化 persist 日志 置顶 任务 跳转") {
+                                section_header(ui, "默认任务行为");
+                                card_group(ui, |ui| {
+                                    ui.row().w_fill().px(14).py(12).gap(12).children(|ui| {
+                                        ui.column().w_fill().gap(2).children(|ui| {
+                                            ui.text("卸载时默认勾选清理持久化数据 (-p)")
+                                                .font_medium();
+                                            ui.text("打开卸载确认弹窗时自动开启「彻底清理 persist 数据」")
+                                                .text_sm()
+                                                .muted();
+                                        });
+                                        if ui
+                                            .switch(&mut self.settings.default_purge_uninstall, "")
+                                            .changed()
+                                        {
+                                            save_app_needed = true;
+                                        }
+                                    });
+
+                                    row_divider(ui);
+
+                                    ui.row().w_fill().px(14).py(12).gap(12).children(|ui| {
+                                        ui.column().w_fill().gap(2).children(|ui| {
+                                            ui.text("任务输出默认最新置顶").font_medium();
+                                            ui.text("在「任务输出」页倒序显示日志，最新行始终处于顶部")
+                                                .text_sm()
+                                                .muted();
+                                        });
+                                        if ui
+                                            .switch(
+                                                &mut self.settings.default_logs_newest_first,
+                                                "",
+                                            )
+                                            .changed()
+                                        {
+                                            self.logs_newest_first =
+                                                self.settings.default_logs_newest_first;
+                                            save_app_needed = true;
+                                        }
+                                    });
+
+                                    row_divider(ui);
+
+                                    ui.row().w_fill().px(14).py(12).gap(12).children(|ui| {
+                                        ui.column().w_fill().gap(2).children(|ui| {
+                                            ui.text("执行任务时自动跳转「任务输出」").font_medium();
+                                            ui.text("触发安装、更新或卸载时立即切换到实时终端输出视图")
+                                                .text_sm()
+                                                .muted();
+                                        });
+                                        if ui
+                                            .switch(&mut self.settings.auto_open_tasks_on_run, "")
+                                            .changed()
+                                        {
+                                            save_app_needed = true;
+                                        }
+                                    });
+                                });
+                            }
+                        }
+
+                        // ===== 外观 =====
+                        if show_appearance {
+                            if matches("外观 深色 浅色 主题 强调色 颜色 紧凑 动画 动效") {
+                                section_header(ui, "主题与色彩");
+                                card_group(ui, |ui| {
+                                    let appearance_opts = [
+                                        (AppAppearance::Dark, "深色"),
+                                        (AppAppearance::Light, "浅色"),
+                                        (AppAppearance::System, "跟随系统"),
+                                    ];
+                                    ui.row().w_fill().px(14).py(12).gap(12).children(|ui| {
+                                        ui.column().w_fill().gap(2).children(|ui| {
+                                            ui.text("界面外观").font_medium();
+                                            ui.text("选择深色、浅色或自动跟随 Windows 系统外观")
+                                                .text_sm()
+                                                .muted();
+                                        });
+                                        if ui
+                                            .select(
+                                                &mut self.settings.appearance,
+                                                &appearance_opts,
+                                            )
+                                            .w(124)
+                                            .changed()
+                                        {
+                                            apply_theme_needed = true;
+                                        }
+                                    });
+
+                                    row_divider(ui);
+
+                                    let accent_opts = [
+                                        (AccentPreset::Blue, "钴蓝（默认）"),
+                                        (AccentPreset::Green, "翠绿"),
+                                        (AccentPreset::Purple, "紫罗兰"),
+                                        (AccentPreset::Amber, "琥珀橙"),
+                                        (AccentPreset::Rose, "玫瑰红"),
+                                    ];
+                                    ui.row().w_fill().px(14).py(12).gap(12).children(|ui| {
+                                        ui.column().w_fill().gap(2).children(|ui| {
+                                            ui.text("主题强调色").font_medium();
+                                            ui.text("作用于主按钮、开关、进度与可更新徽章")
+                                                .text_sm()
+                                                .muted();
+                                        });
+                                        if ui
+                                            .select(&mut self.settings.accent, &accent_opts)
+                                            .w(124)
+                                            .changed()
+                                        {
+                                            apply_theme_needed = true;
+                                        }
+                                    });
+                                });
+
+                                section_header(ui, "布局与动效");
+                                card_group(ui, |ui| {
+                                    ui.row().w_fill().px(14).py(12).gap(12).children(|ui| {
+                                        ui.column().w_fill().gap(2).children(|ui| {
+                                            ui.text("紧凑界面密度").font_medium();
+                                            ui.text("缩小控件高度与行间距，在同屏显示更多软件包")
+                                                .text_sm()
+                                                .muted();
+                                        });
+                                        if ui
+                                            .switch(&mut self.settings.compact, "")
+                                            .changed()
+                                        {
+                                            apply_theme_needed = true;
+                                        }
+                                    });
+
+                                    row_divider(ui);
+
+                                    ui.row().w_fill().px(14).py(12).gap(12).children(|ui| {
+                                        ui.column().w_fill().gap(2).children(|ui| {
+                                            ui.text("界面过渡动画").font_medium();
+                                            ui.text("关闭后悬停、开关与弹窗立即响应，无缓动过渡")
+                                                .text_sm()
+                                                .muted();
+                                        });
+                                        if ui
+                                            .switch(&mut self.settings.enable_motion, "")
+                                            .changed()
+                                        {
+                                            apply_theme_needed = true;
+                                        }
+                                    });
+                                });
+                            }
+                        }
+
+                        // ===== Scoop 与网络 =====
+                        if show_scoop {
+                            if matches("代理 proxy github token gh_token aria2 多线程 进程 ignore 网络") {
+                                section_header(ui, "网络代理与 GitHub 认证（同步 Scoop config.json）");
+                                card_group(ui, |ui| {
+                                    ui.row().w_fill().px(14).py(12).gap(12).children(|ui| {
+                                        ui.column().w_fill().gap(2).children(|ui| {
+                                            ui.text("网络代理 (proxy)").font_medium();
+                                            ui.text("同时用于 Scoop CLI 下载与「链接安装」接口请求，留空则直连")
+                                                .text_sm()
+                                                .muted();
+                                        });
+                                        ui.row().gap(6).children(|ui| {
+                                            ui.text_input(&mut self.scoop_cli_cfg.proxy)
+                                                .placeholder("如 127.0.0.1:7890")
+                                                .w(150);
+                                            if ui
+                                                .button("读系统代理")
+                                                .outline()
+                                                .small()
+                                                .clicked()
+                                            {
+                                                detect_proxy = true;
+                                            }
+                                        });
+                                    });
+
+                                    row_divider(ui);
+
+                                    ui.row().w_fill().px(14).py(12).gap(12).children(|ui| {
+                                        ui.column().w_fill().gap(2).children(|ui| {
+                                            ui.text("GitHub Token (gh_token)").font_medium();
+                                            ui.text("提高 Releases 解析与 checkver 限额（5000 次/时）并支持私有库")
+                                                .text_sm()
+                                                .muted();
+                                        });
+                                        ui.text_input(&mut self.scoop_cli_cfg.gh_token)
+                                            .placeholder("ghp_...（可选）")
+                                            .password()
+                                            .revealable()
+                                            .w(210);
+                                    });
+
+                                    row_divider(ui);
+
+                                    ui.row().w_fill().px(14).py(10).gap(8).children(|ui| {
+                                        if let Some(ref cfg_dir) = scoop_cfg_dir {
+                                            if ui
+                                                .button("打开 Scoop 配置目录")
+                                                .icon(IconName::FolderOpen)
+                                                .ghost()
+                                                .small()
+                                                .clicked()
+                                            {
+                                                open_dir_target = Some(cfg_dir.clone());
+                                            }
+                                        }
+                                        ui.spacer();
+                                        if ui
+                                            .button("保存网络与认证配置")
+                                            .primary()
+                                            .small()
+                                            .clicked()
+                                        {
+                                            save_scoop_cfg = true;
+                                        }
+                                    });
+                                });
+
+                                section_header(ui, "Scoop 行为开关");
+                                card_group(ui, |ui| {
+                                    ui.row().w_fill().px(14).py(12).gap(12).children(|ui| {
+                                        ui.column().w_fill().gap(2).children(|ui| {
+                                            ui.text("启用 Aria2 多线程下载").font_medium();
+                                            let hint = if aria2_installed {
+                                                "已检测到本机安装了 aria2，可加速大文件下载"
+                                            } else {
+                                                "本机尚未安装 aria2，建议先在「搜索安装」中安装 aria2"
+                                            };
+                                            ui.text(hint).text_sm().muted();
+                                        });
+                                        if ui
+                                            .switch(&mut self.scoop_cli_cfg.aria2_enabled, "")
+                                            .changed()
+                                        {
+                                            save_scoop_cfg = true;
+                                        }
+                                    });
+
+                                    row_divider(ui);
+
+                                    ui.row().w_fill().px(14).py(12).gap(12).children(|ui| {
+                                        ui.column().w_fill().gap(2).children(|ui| {
+                                            ui.text("忽略运行中进程检测").font_medium();
+                                            ui.text("关闭后更安全（检测到软件运行时将弹出关闭并重试提示）")
+                                                .text_sm()
+                                                .muted();
+                                        });
+                                        if ui
+                                            .switch(
+                                                &mut self.scoop_cli_cfg.ignore_running_processes,
+                                                "",
+                                            )
+                                            .changed()
+                                        {
+                                            save_scoop_cfg = true;
+                                        }
+                                    });
+                                });
+                            }
+                        }
+
+                        // ===== 链接安装与关于 =====
+                        if show_releases {
+                            if matches("链接安装 shim 快捷方式 autoupdate checkver 默认") {
+                                section_header(ui, "链接安装默认选项");
+                                card_group(ui, |ui| {
+                                    ui.row().w_fill().px(14).py(12).gap(12).children(|ui| {
+                                        ui.column().w_fill().gap(2).children(|ui| {
+                                            ui.text("默认自动识别主程序 (.exe) 与快捷方式")
+                                                .font_medium();
+                                            ui.text("通过 Releases 链接安装压缩包后自动生成 Shim 与快捷方式")
+                                                .text_sm()
+                                                .muted();
+                                        });
+                                        if ui
+                                            .switch(&mut self.settings.default_auto_shim, "")
+                                            .changed()
+                                        {
+                                            self.draft_auto_shim = self.settings.default_auto_shim;
+                                            save_app_needed = true;
+                                        }
+                                    });
+
+                                    row_divider(ui);
+
+                                    ui.row().w_fill().px(14).py(12).gap(12).children(|ui| {
+                                        ui.column().w_fill().gap(2).children(|ui| {
+                                            ui.text("默认写入版本更新追踪 (autoupdate)")
+                                                .font_medium();
+                                            ui.text("自动为 GitHub Releases 清单生成 checkver 与 autoupdate")
+                                                .text_sm()
+                                                .muted();
+                                        });
+                                        if ui
+                                            .switch(&mut self.settings.default_autoupdate, "")
+                                            .changed()
+                                        {
+                                            self.draft_autoupdate =
+                                                self.settings.default_autoupdate;
+                                            save_app_needed = true;
+                                        }
+                                    });
+                                });
+                            }
+
+                            if matches("配置文件 重置 恢复默认 关于 版本 github") {
+                                section_header(ui, "配置与关于");
+                                card_group(ui, |ui| {
+                                    ui.row().w_fill().px(14).py(12).gap(12).children(|ui| {
+                                        ui.column().w_fill().gap(2).children(|ui| {
+                                            ui.text("软件配置文件").font_medium();
+                                            ui.text(&settings_path_str)
+                                                .text_sm()
+                                                .muted()
+                                                .truncate();
+                                        });
+                                        ui.row().gap(6).children(|ui| {
+                                            if ui
+                                                .button("打开目录")
+                                                .icon(IconName::FolderOpen)
+                                                .outline()
+                                                .small()
+                                                .clicked()
+                                            {
+                                                open_dir_target = Some(settings_dir());
+                                            }
+                                            if ui.button("恢复默认").ghost().small().clicked() {
+                                                reset_defaults = true;
+                                            }
+                                        });
+                                    });
+
+                                    row_divider(ui);
+
+                                    ui.row().w_fill().px(14).py(12).gap(12).children(|ui| {
+                                        ui.column().w_fill().gap(2).children(|ui| {
+                                            ui.text("Scoop Manager v0.1.0").font_medium();
+                                            ui.text("基于纯 Rust 与 DEEIX-AI/cpui 构建的轻量桌面管理工具")
+                                                .text_sm()
+                                                .muted();
+                                        });
+                                        if ui
+                                            .button("GitHub 仓库")
+                                            .icon(IconName::ExternalLink)
+                                            .outline()
+                                            .small()
+                                            .clicked()
+                                        {
+                                            open_url_target = Some(String::from(
+                                                "https://github.com/cyscjl/scoop-manager",
+                                            ));
+                                        }
+                                    });
+                                });
+                            }
+                        }
+                    });
+                });
+            });
+            panel_resp.clicked() || panel_resp.hovered()
+        });
+
+        if close_requested || (scrim_resp.clicked() && !panel_clicked_inside) {
+            self.settings_open = false;
+        }
+        if detect_proxy {
+            match detect_windows_system_proxy() {
+                Some(p) => {
+                    self.scoop_cli_cfg.proxy = p;
+                    ui.toast("已读取系统代理，点击「保存网络与认证配置」生效")
+                        .success();
+                }
+                None => {
+                    ui.toast("未检测到 Windows 系统代理配置").danger();
+                }
+            }
+        }
+        if save_scoop_cfg {
+            match save_scoop_cli_config(&self.scoop_cli_cfg) {
+                Ok(()) => {
+                    ui.toast("Scoop 配置已保存至 ~/.config/scoop/config.json")
+                        .success();
+                }
+                Err(err) => {
+                    ui.toast(err).danger();
+                }
+            }
+        }
+        if startup_changed || startup_minimized_changed {
+            let target_enabled = self.settings.launch_at_startup;
+            let target_minimized = self.settings.start_minimized_to_tray;
+            if target_enabled && target_minimized && !self.settings.enable_tray {
+                self.settings.enable_tray = true;
+            }
+            match set_startup_enabled(target_enabled, target_minimized) {
+                Ok(()) => {
+                    save_app_needed = true;
+                    let msg = if !target_enabled {
+                        "已关闭开机自启动"
+                    } else if startup_minimized_changed && !startup_changed {
+                        if target_minimized {
+                            "已更新为开机静默驻留状态栏"
+                        } else {
+                            "已更新为开机显示主窗口"
+                        }
+                    } else if target_minimized {
+                        "已开启开机自启动（静默驻留状态栏）"
+                    } else {
+                        "已开启开机自启动"
+                    };
+                    ui.toast(msg).success();
+                }
+                Err(err) => {
+                    if startup_changed {
+                        self.settings.launch_at_startup = !target_enabled;
+                    }
+                    if startup_minimized_changed {
+                        self.settings.start_minimized_to_tray = !target_minimized;
+                    }
+                    ui.toast(err).danger();
+                }
+            }
+        }
+        if reset_defaults {
+            if self.tray_runtime_allowed && self.settings.launch_at_startup {
+                let _ = set_startup_enabled(false, true);
+            }
+            self.settings = AppSettings::default();
+            self.settings_root_input.clear();
+            self.logs_newest_first = self.settings.default_logs_newest_first;
+            self.draft_auto_shim = self.settings.default_auto_shim;
+            self.draft_autoupdate = self.settings.default_autoupdate;
+            self.apply_theme_and_save(ui);
+            let default_root = resolve_scoop_root();
+            if default_root != self.scoop_root {
+                self.scoop_root = default_root;
+                self.scanning = true;
+                spawn_scan(self.scoop_root.clone(), self.tx.clone(), ui.waker());
+            }
+            ui.toast("已恢复默认应用设置").success();
+        } else if apply_theme_needed {
+            self.apply_theme_and_save(ui);
+        } else if save_app_needed {
+            self.persist_settings(ui);
+        }
+        if let Some(new_root) = rescan_root {
+            self.scoop_root = new_root;
+            self.scanning = true;
+            spawn_scan(self.scoop_root.clone(), self.tx.clone(), ui.waker());
+            ui.toast("已更新 Scoop 根目录并开始重新扫描").success();
+        }
+        if let Some(dir) = open_dir_target {
+            open_directory(&dir);
+        }
+        if let Some(url) = open_url_target {
+            open_url(&url);
+        }
+    }
 }
 
 impl App for ScoopApp {
@@ -1533,6 +2455,8 @@ impl App for ScoopApp {
         }
 
         self.drain_worker_messages(ui);
+        self.sync_tray(ui);
+        let tray_action = self.drain_tray_commands(ui);
 
         let focus_search = ui.action(AppCommand::FocusSearch);
         if ui.action(AppCommand::Refresh) && !self.scanning {
@@ -1541,6 +2465,13 @@ impl App for ScoopApp {
         }
         if ui.action(AppCommand::ShowTasks) {
             self.page = NavPage::Tasks;
+        }
+        if ui.action(AppCommand::OpenSettings) {
+            if self.settings_open {
+                self.settings_open = false;
+            } else {
+                self.open_settings();
+            }
         }
 
         let t = ui.theme();
@@ -1698,7 +2629,8 @@ impl App for ScoopApp {
                             spawn_scan(self.scoop_root.clone(), self.tx.clone(), ui.waker());
                         }
 
-                        let theme_icon = if self.dark_mode {
+                        let is_dark = t.is_dark();
+                        let theme_icon = if is_dark {
                             IconName::Sun
                         } else {
                             IconName::Moon
@@ -1712,12 +2644,24 @@ impl App for ScoopApp {
                             .tooltip("切换深色 / 浅色外观")
                             .clicked()
                         {
-                            self.dark_mode = !self.dark_mode;
-                            ui.set_appearance(if self.dark_mode {
-                                Appearance::Dark
+                            self.settings.appearance = if is_dark {
+                                AppAppearance::Light
                             } else {
-                                Appearance::Light
-                            });
+                                AppAppearance::Dark
+                            };
+                            self.apply_theme_and_save(ui);
+                        }
+
+                        if ui
+                            .button("设置")
+                            .icon(IconName::Settings)
+                            .icon_only()
+                            .ghost()
+                            .small()
+                            .tooltip("软件设置 (Ctrl+,)")
+                            .clicked()
+                        {
+                            self.open_settings();
                         }
                     });
 
@@ -1749,7 +2693,9 @@ impl App for ScoopApp {
             pending_action = modal_action;
         }
 
-        if focus_search {
+        self.render_settings_modal(ui);
+
+        if focus_search && !self.settings_open {
             if self.page == NavPage::Discover {
                 if let Some(resp) = discover_input_resp {
                     ui.focus(&resp);
@@ -1763,9 +2709,22 @@ impl App for ScoopApp {
             }
         }
 
-        if let Some(act) = pending_action {
+        if let Some(act) = tray_action.or(pending_action) {
             self.apply_action(act, ui);
         }
+    }
+
+    fn close_requested(&mut self, _window: Window) -> bool {
+        if self.tray_runtime_allowed
+            && self.settings.enable_tray
+            && self.settings.close_to_tray
+            && !is_force_quit_requested()
+            && hide_main_window()
+        {
+            return false;
+        }
+        self.tray = None;
+        true
     }
 }
 
@@ -1819,5 +2778,18 @@ mod tests {
         app.set_page(NavPage::GitInstall);
         ctx.frame(&mut target, &mut app);
         ctx.frame(&mut target, &mut app);
+
+        // Render Settings modal across all 4 tabs
+        app.open_settings();
+        for tab in [
+            SettingsTab::General,
+            SettingsTab::Appearance,
+            SettingsTab::Scoop,
+            SettingsTab::Releases,
+        ] {
+            app.settings_tab = tab;
+            ctx.frame(&mut target, &mut app);
+            ctx.frame(&mut target, &mut app);
+        }
     }
 }
