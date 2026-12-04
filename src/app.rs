@@ -2,8 +2,12 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use cpui::{App, IconName, Key, Place, Side, Style, Ui, Window};
+use cpui::{App, FileDialog, IconName, Key, Place, Side, Style, Ui, Window};
 
+use crate::scoop::backup::{
+    build_backup_bundle, build_restore_plan, build_restore_ps_script, export_backup_to_file,
+    load_backup_from_file, write_local_manifests_from_bundle, ScoopBackupBundle,
+};
 use crate::scoop::models::{
     BucketApp, BucketDetail, CacheStats, CachedBucketEntry, InstalledApp, LogLine, OldVersionEntry,
     TaskExpectation, TaskRequest, WorkerMessage,
@@ -13,8 +17,9 @@ use crate::scoop::release_parser::{
     save_manifest_to_local_bucket, ParsedRelease,
 };
 use crate::scoop::runner::{
-    launch_executable, open_directory, open_url, spawn_check_app_update, spawn_parse_release,
-    spawn_scan, spawn_scoop_task, spawn_stage_app_update, validate_bucket_url, validate_token,
+    launch_executable, open_directory, open_url, spawn_check_app_update, spawn_custom_ps_task,
+    spawn_parse_release, spawn_scan, spawn_scoop_task, spawn_stage_app_update, validate_bucket_url,
+    validate_token,
 };
 use crate::scoop::scanner::{
     format_bytes, resolve_scoop_root, search_bucket_entries, KNOWN_BUCKETS,
@@ -81,6 +86,8 @@ enum UiAction {
         name: String,
         version: String,
     },
+    ExportBackup(PathBuf),
+    ExecuteRestore,
     Uninstall {
         name: String,
         purge: bool,
@@ -136,6 +143,12 @@ pub struct ScoopApp {
 
     custom_bucket_name: String,
     custom_bucket_url: String,
+
+    cleanup_tab: usize,
+    loaded_backup: Option<(PathBuf, ScoopBackupBundle)>,
+    backup_error: Option<String>,
+    restore_include_local: bool,
+    restore_apply_holds: bool,
 
     sidebar_query: String,
     installed_bucket: String,
@@ -247,6 +260,11 @@ impl ScoopApp {
             scanning: false,
             custom_bucket_name: String::new(),
             custom_bucket_url: String::new(),
+            cleanup_tab: 0,
+            loaded_backup: None,
+            backup_error: None,
+            restore_include_local: true,
+            restore_apply_holds: true,
             sidebar_query: String::new(),
             installed_bucket: String::from("all"),
             installed_sort: 0,
@@ -997,6 +1015,82 @@ impl ScoopApp {
                     quiet: false,
                 };
                 spawn_scoop_task(self.scoop_root.clone(), req, self.tx.clone(), ui.waker());
+            }
+            UiAction::ExportBackup(path) => {
+                let bundle =
+                    build_backup_bundle(&self.scoop_root, &self.bucket_details, &self.installed);
+                match export_backup_to_file(&path, &bundle) {
+                    Ok(()) => {
+                        ui.toast("Scoop 备份已导出")
+                            .description(format!(
+                                "{} 个软件源 / {} 个软件 / {} 个 local 清单 → {}",
+                                bundle.buckets.len(),
+                                bundle.apps.len(),
+                                bundle.local_manifests.len(),
+                                path.display()
+                            ))
+                            .success();
+                    }
+                    Err(err) => {
+                        ui.toast("导出备份失败").description(err).danger();
+                    }
+                }
+            }
+            UiAction::ExecuteRestore => {
+                if self.task_running {
+                    return;
+                }
+                let Some((_, ref bundle)) = self.loaded_backup else {
+                    return;
+                };
+                let mut written_local = 0usize;
+                if self.restore_include_local && !bundle.local_manifests.is_empty() {
+                    match write_local_manifests_from_bundle(&self.scoop_root, bundle) {
+                        Ok(n) => written_local = n,
+                        Err(err) => {
+                            ui.toast("恢复 local 清单失败").description(err).danger();
+                            return;
+                        }
+                    }
+                }
+                let plan = build_restore_plan(
+                    bundle,
+                    &self.buckets,
+                    &self.installed,
+                    self.restore_include_local,
+                    self.restore_apply_holds,
+                );
+                if plan.missing_buckets.is_empty()
+                    && plan.missing_apps.is_empty()
+                    && plan.apps_to_hold.is_empty()
+                {
+                    if written_local > 0 {
+                        self.scanning = true;
+                        spawn_scan(self.scoop_root.clone(), self.tx.clone(), ui.waker());
+                        ui.toast(format_args!("已恢复 {written_local} 个 local 清单"))
+                            .description("所有软件源与软件在当前机器均已存在")
+                            .success();
+                    } else {
+                        ui.toast("当前环境已包含备份中的全部软件源与软件");
+                    }
+                    return;
+                }
+                let script = build_restore_ps_script(&plan);
+                let preview = format!(
+                    "> 开始换机恢复：写入 {written_local} 个 local 清单、添加 {} 个源、安装 {} 个软件、锁定 {} 个版本",
+                    plan.missing_buckets.len(),
+                    plan.missing_apps.len(),
+                    plan.apps_to_hold.len()
+                );
+                spawn_custom_ps_task(
+                    self.scoop_root.clone(),
+                    String::from("从备份恢复 Scoop 环境"),
+                    preview,
+                    script,
+                    self.tx.clone(),
+                    ui.waker(),
+                );
+                self.page = NavPage::Tasks;
             }
             UiAction::Uninstall { name, purge } => {
                 if self.task_running || !validate_token(&name) {
@@ -2001,6 +2095,24 @@ impl ScoopApp {
 
     fn render_cleanup_page(&mut self, ui: &mut Ui<'_>) -> Option<UiAction> {
         let mut pending: Option<UiAction> = None;
+
+        if let Some([path]) = ui.file_dialog_result("backup_export") {
+            pending = Some(UiAction::ExportBackup(path.clone()));
+        }
+        if let Some([path]) = ui.file_dialog_result("backup_import") {
+            let chosen = path.clone();
+            match load_backup_from_file(&chosen) {
+                Ok(bundle) => {
+                    self.loaded_backup = Some((chosen, bundle));
+                    self.backup_error = None;
+                }
+                Err(err) => {
+                    self.loaded_backup = None;
+                    self.backup_error = Some(err);
+                }
+            }
+        }
+
         let busy = self.task_running;
         let cache = self.cache_stats.clone();
         let old_versions = self.old_versions.clone();
@@ -2009,6 +2121,196 @@ impl ScoopApp {
         let cache_dir = self.scoop_root.join("cache");
 
         ui.scroll().fill().px(24).py(16).gap(10).children(|ui| {
+            ui.tabs(&mut self.cleanup_tab, &[(0usize, "空间清理"), (1usize, "备份与迁移")])
+                .line();
+
+            if self.cleanup_tab == 1 {
+                let local_manifest_count = self
+                    .bucket_details
+                    .iter()
+                    .find(|b| b.name.eq_ignore_ascii_case("local"))
+                    .map(|b| b.manifest_count)
+                    .unwrap_or(0);
+                let git_bucket_count = self.bucket_details.iter().filter(|b| b.is_git).count();
+
+                section_header(ui, "一键导出备份（换机迁移）");
+                card_group(ui, |ui| {
+                    ui.row().w_fill().px(16).py(14).gap(16).children(|ui| {
+                        ui.column().w_fill().gap(4).children(|ui| {
+                            ui.row().gap(8).children(|ui| {
+                                ui.text("导出完整 Scoop 环境快照").font_medium();
+                                ui.badge(format_args!("{git_bucket_count} 个源"));
+                                ui.badge(format_args!("{} 个软件", self.installed.len()));
+                                if local_manifest_count > 0 {
+                                    ui.badge(format_args!(
+                                        "{local_manifest_count} 个 local 清单"
+                                    ))
+                                    .primary();
+                                }
+                            });
+                            ui.text("打包所有 Git 软件源地址、已安装软件及锁定状态，并完整内嵌 buckets\\local 自定义清单（弥补原生 scoop export 不备份本地清单的不足）。")
+                                .text_sm()
+                                .muted();
+                        });
+                        if ui
+                            .button("导出备份…")
+                            .icon(IconName::Upload)
+                            .primary()
+                            .small()
+                            .clicked()
+                        {
+                            ui.show_file_dialog(
+                                "backup_export",
+                                FileDialog::save_file()
+                                    .title("导出 Scoop 迁移备份")
+                                    .file_name("scoop-backup.json")
+                                    .filter("Scoop 备份 JSON", &["json"]),
+                            );
+                        }
+                    });
+                });
+
+                section_header(ui, "从备份文件导入恢复");
+                card_group(ui, |ui| {
+                    ui.row().w_fill().px(16).py(14).gap(16).children(|ui| {
+                        ui.column().w_fill().gap(4).children(|ui| {
+                            ui.text("选择备份 JSON（兼容 Scoop Manager 备份与原生 scoop export）")
+                                .font_medium();
+                            if let Some((ref path, ref bundle)) = self.loaded_backup {
+                                ui.text(format_args!(
+                                    "已加载：{}（导出时间：{}）",
+                                    path.display(),
+                                    bundle.exported_at
+                                ))
+                                .text_sm()
+                                .muted()
+                                .truncate();
+                            } else {
+                                ui.text("选择文件后将自动对比本机差异，仅恢复缺失的软件源与软件，不会重复安装已有软件。")
+                                    .text_sm()
+                                    .muted();
+                            }
+                        });
+                        if ui
+                            .button("选择文件…")
+                            .icon(IconName::Download)
+                            .outline()
+                            .small()
+                            .clicked()
+                        {
+                            ui.show_file_dialog(
+                                "backup_import",
+                                FileDialog::open_file()
+                                    .title("选择 Scoop 备份文件")
+                                    .filter("Scoop 备份 JSON", &["json"]),
+                            );
+                        }
+                    });
+
+                    if let Some(ref err) = self.backup_error {
+                        let danger = ui.theme().danger;
+                        row_divider(ui);
+                        ui.row().w_fill().px(16).py(12).gap(8).children(|ui| {
+                            ui.icon(IconName::Error).text_color(danger);
+                            ui.text(err).text_sm().text_color(danger);
+                        });
+                    }
+                });
+
+                let mut clear_backup = false;
+                if let Some((_, bundle)) = self.loaded_backup.clone() {
+                    let plan = build_restore_plan(
+                        &bundle,
+                        &self.buckets,
+                        &self.installed,
+                        self.restore_include_local,
+                        self.restore_apply_holds,
+                    );
+                    section_header(ui, "恢复预览与选项");
+                    card_group(ui, |ui| {
+                        ui.column().w_fill().p(16).gap(10).children(|ui| {
+                            ui.row().gap(8).children(|ui| {
+                                ui.badge(format_args!(
+                                    "待添加源：{}",
+                                    plan.missing_buckets.len()
+                                ));
+                                ui.badge(format_args!(
+                                    "待安装软件：{}",
+                                    plan.missing_apps.len()
+                                ))
+                                .primary();
+                                ui.badge(format_args!(
+                                    "本机已有：{}",
+                                    plan.already_installed_count
+                                ))
+                                .success();
+                                if !bundle.local_manifests.is_empty() {
+                                    ui.badge(format_args!(
+                                        "内嵌 local 清单：{}",
+                                        bundle.local_manifests.len()
+                                    ));
+                                }
+                            });
+
+                            if !plan.missing_buckets.is_empty() {
+                                let names: Vec<&str> = plan
+                                    .missing_buckets
+                                    .iter()
+                                    .map(|b| b.name.as_str())
+                                    .collect();
+                                ui.text(format_args!("将添加软件源：{}", names.join(", ")))
+                                    .text_sm()
+                                    .muted();
+                            }
+                            if !plan.missing_apps.is_empty() {
+                                let names: Vec<&str> = plan
+                                    .missing_apps
+                                    .iter()
+                                    .map(|a| a.name.as_str())
+                                    .collect();
+                                ui.text(format_args!("将安装软件：{}", names.join(", ")))
+                                    .text_sm()
+                                    .muted();
+                            }
+
+                            ui.row().gap(16).children(|ui| {
+                                if !bundle.local_manifests.is_empty() {
+                                    ui.checkbox(
+                                        &mut self.restore_include_local,
+                                        "同时恢复 local 软件源自定义清单",
+                                    );
+                                }
+                                ui.checkbox(
+                                    &mut self.restore_apply_holds,
+                                    "恢复原机版本锁定（scoop hold）",
+                                );
+                            });
+
+                            ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                                if ui.button("清除预览").ghost().small().clicked() {
+                                    clear_backup = true;
+                                }
+                                if ui
+                                    .button("开始一键恢复")
+                                    .icon(IconName::Play)
+                                    .primary()
+                                    .small()
+                                    .disabled(busy)
+                                    .clicked()
+                                {
+                                    pending = Some(UiAction::ExecuteRestore);
+                                }
+                            });
+                        });
+                    });
+                }
+                if clear_backup {
+                    self.loaded_backup = None;
+                    self.backup_error = None;
+                }
+                return;
+            }
+
             section_header(ui, "空间占用概览");
             card_group(ui, |ui| {
                 ui.row().w_fill().px(16).py(14).gap(16).children(|ui| {
@@ -3553,11 +3855,11 @@ impl App for ScoopApp {
                         let reclaimable_count =
                             self.cache_stats.file_count + self.old_versions.len();
                         if reclaimable_count > 0 {
-                            ui.sidebar_item(&mut self.page, NavPage::Cleanup, "空间清理")
+                            ui.sidebar_item(&mut self.page, NavPage::Cleanup, "清理与迁移")
                                 .icon(IconName::HardDrive)
                                 .badge(reclaimable_count);
                         } else {
-                            ui.sidebar_item(&mut self.page, NavPage::Cleanup, "空间清理")
+                            ui.sidebar_item(&mut self.page, NavPage::Cleanup, "清理与迁移")
                                 .icon(IconName::HardDrive);
                         }
 
@@ -3618,7 +3920,7 @@ impl App for ScoopApp {
                         NavPage::Discover => "搜索安装",
                         NavPage::GitInstall => "链接安装",
                         NavPage::Buckets => "软件源",
-                        NavPage::Cleanup => "空间清理",
+                        NavPage::Cleanup => "清理与迁移",
                         NavPage::Tasks => "任务输出",
                     };
                     let bucket_opts = self.bucket_select_options();
@@ -3820,6 +4122,12 @@ mod tests {
             ctx.frame(&mut target, &mut app);
             ctx.frame(&mut target, &mut app);
         }
+
+        // Also render Backup & Migration tab inside Cleanup page
+        app.set_page(NavPage::Cleanup);
+        app.cleanup_tab = 1;
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
 
         // Also render GitInstall with a populated ParsedRelease
         app.draft_app_name = "demo".into();

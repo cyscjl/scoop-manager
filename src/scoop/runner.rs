@@ -923,6 +923,141 @@ fn build_ps_script(request: &TaskRequest) -> String {
     parts.join("; ")
 }
 
+pub fn spawn_custom_ps_task(
+    scoop_root: PathBuf,
+    title: String,
+    preview: String,
+    ps_script: String,
+    tx: Sender<WorkerMessage>,
+    waker: Waker,
+) {
+    std::thread::spawn(move || {
+        let _ = tx.send(WorkerMessage::TaskStarted {
+            title: title.clone(),
+            quiet: false,
+        });
+        let _ = tx.send(WorkerMessage::TaskOutput(LogLine {
+            text: preview,
+            is_err: false,
+        }));
+        waker.wake();
+
+        let mut cmd = Command::new(find_powershell());
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &ps_script,
+        ])
+        .env("SCOOP", &scoop_root)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        if let Some(existing_path) = std::env::var_os("PATH") {
+            let shims = scoop_root.join("shims");
+            let mut paths = vec![shims];
+            paths.extend(std::env::split_paths(&existing_path));
+            if let Ok(joined) = std::env::join_paths(paths) {
+                cmd.env("PATH", joined);
+            }
+        }
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) => {
+                let reason = format!("无法启动 PowerShell: {err}");
+                let _ = tx.send(WorkerMessage::TaskOutput(LogLine {
+                    text: reason.clone(),
+                    is_err: true,
+                }));
+                let _ = tx.send(WorkerMessage::TaskFinished {
+                    title,
+                    success: false,
+                    exit_code: None,
+                    failure_reason: Some(reason),
+                    blocked_by_running: Vec::new(),
+                    failed_request: None,
+                    quiet: false,
+                    was_bucket_sync: false,
+                });
+                waker.wake();
+                return;
+            }
+        };
+
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let tx_out = tx.clone();
+        let waker_out = waker.clone();
+        let h_out = std::thread::spawn(move || {
+            if let Some(out) = stdout {
+                let reader = BufReader::new(out);
+                for line in reader.lines().map_while(Result::ok) {
+                    let clean = strip_ansi(&line);
+                    if !clean.is_empty() {
+                        let is_err = is_error_output_line(&clean);
+                        let _ = tx_out.send(WorkerMessage::TaskOutput(LogLine {
+                            text: clean,
+                            is_err,
+                        }));
+                        waker_out.wake();
+                    }
+                }
+            }
+        });
+
+        let tx_err = tx.clone();
+        let waker_err = waker.clone();
+        let h_err = std::thread::spawn(move || {
+            if let Some(err_stream) = stderr {
+                let reader = BufReader::new(err_stream);
+                for line in reader.lines().map_while(Result::ok) {
+                    let clean = strip_ansi(&line);
+                    if !clean.is_empty() {
+                        let _ = tx_err.send(WorkerMessage::TaskOutput(LogLine {
+                            text: clean,
+                            is_err: true,
+                        }));
+                        waker_err.wake();
+                    }
+                }
+            }
+        });
+
+        let status = child.wait();
+        let _ = h_out.join();
+        let _ = h_err.join();
+
+        let (exit_ok, exit_code) = match status {
+            Ok(s) => (s.success(), s.code()),
+            Err(_) => (false, None),
+        };
+
+        let post_snapshot = load_snapshot(&scoop_root);
+        let _ = tx.send(WorkerMessage::SnapshotReady(post_snapshot));
+        let _ = tx.send(WorkerMessage::TaskFinished {
+            title,
+            success: exit_ok,
+            exit_code,
+            failure_reason: if exit_ok {
+                None
+            } else {
+                Some(String::from("迁移恢复过程中存在失败项，请查看任务输出"))
+            },
+            blocked_by_running: Vec::new(),
+            failed_request: None,
+            quiet: false,
+            was_bucket_sync: false,
+        });
+        waker.wake();
+    });
+}
+
 pub fn spawn_scoop_task(
     scoop_root: PathBuf,
     request: TaskRequest,
