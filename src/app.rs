@@ -9,6 +9,10 @@ use crate::scoop::backup::{
     build_backup_bundle, build_restore_plan, build_restore_ps_script, export_backup_to_file,
     load_backup_from_file, write_local_manifests_from_bundle, ScoopBackupBundle,
 };
+use crate::scoop::local_bucket::{
+    delete_local_manifest, list_local_manifests, local_bucket_dir, read_local_manifest_raw,
+    save_local_manifest_raw, LocalManifestSummary,
+};
 use crate::scoop::models::{
     BucketApp, BucketDetail, CacheStats, CachedBucketEntry, InstalledApp, LogLine, OldVersionEntry,
     TaskExpectation, TaskRequest, WorkerMessage,
@@ -19,8 +23,8 @@ use crate::scoop::release_parser::{
 };
 use crate::scoop::runner::{
     create_desktop_shortcut, launch_executable, open_directory, open_terminal_for_app, open_url,
-    spawn_check_app_update, spawn_custom_ps_task, spawn_parse_release, spawn_scan,
-    spawn_scoop_task, spawn_stage_app_update, validate_bucket_url, validate_token,
+    spawn_check_app_update, spawn_check_local_manifests, spawn_custom_ps_task, spawn_parse_release,
+    spawn_scan, spawn_scoop_task, spawn_stage_app_update, validate_bucket_url, validate_token,
 };
 use crate::scoop::scanner::{
     format_bytes, resolve_scoop_root, search_bucket_entries, KNOWN_BUCKETS,
@@ -81,6 +85,11 @@ enum UiAction {
         url: Option<String>,
     },
     RemoveBucket(String),
+    CheckLocalManifests(Option<String>),
+    DeleteLocalManifest {
+        name: String,
+        path: PathBuf,
+    },
     CleanCacheAll,
     CleanupOldVersions(Option<String>),
     SwitchVersion {
@@ -153,8 +162,13 @@ pub struct ScoopApp {
     old_versions: Vec<OldVersionEntry>,
     scanning: bool,
 
+    buckets_tab: usize,
     custom_bucket_name: String,
     custom_bucket_url: String,
+    local_manifests: Vec<LocalManifestSummary>,
+    editing_local_manifest: Option<(String, PathBuf)>,
+    local_editor_json: String,
+    local_editor_error: Option<String>,
 
     cleanup_tab: usize,
     loaded_backup: Option<(PathBuf, ScoopBackupBundle)>,
@@ -271,8 +285,13 @@ impl ScoopApp {
             cache_stats: CacheStats::default(),
             old_versions: Vec::new(),
             scanning: false,
+            buckets_tab: 0,
             custom_bucket_name: String::new(),
             custom_bucket_url: String::new(),
+            local_manifests: Vec::new(),
+            editing_local_manifest: None,
+            local_editor_json: String::new(),
+            local_editor_error: None,
             cleanup_tab: 0,
             loaded_backup: None,
             backup_error: None,
@@ -526,6 +545,7 @@ impl ScoopApp {
                     self.bucket_entries = snap.bucket_entries;
                     self.cache_stats = snap.cache_stats;
                     self.old_versions = snap.old_versions;
+                    self.local_manifests = list_local_manifests(&self.scoop_root);
                     self.scanning = false;
                     self.search_dirty = true;
 
@@ -973,6 +993,39 @@ impl ScoopApp {
                 };
                 spawn_scoop_task(self.scoop_root.clone(), req, self.tx.clone(), ui.waker());
             }
+            UiAction::CheckLocalManifests(only_app) => {
+                if self.task_running {
+                    return;
+                }
+                spawn_check_local_manifests(
+                    self.scoop_root.clone(),
+                    only_app,
+                    self.tx.clone(),
+                    ui.waker(),
+                );
+            }
+            UiAction::DeleteLocalManifest { name, path } => match delete_local_manifest(&path) {
+                Ok(()) => {
+                    if self
+                        .editing_local_manifest
+                        .as_ref()
+                        .is_some_and(|(_, p)| p == &path)
+                    {
+                        self.editing_local_manifest = None;
+                        self.local_editor_json.clear();
+                        self.local_editor_error = None;
+                    }
+                    self.local_manifests = list_local_manifests(&self.scoop_root);
+                    self.scanning = true;
+                    spawn_scan(self.scoop_root.clone(), self.tx.clone(), ui.waker());
+                    ui.toast(format_args!("已删除 local 清单：{name}")).success();
+                }
+                Err(err) => {
+                    ui.toast(format_args!("删除 {name} 失败"))
+                        .description(err)
+                        .danger();
+                }
+            },
             UiAction::CleanCacheAll => {
                 if self.task_running {
                     return;
@@ -2038,6 +2091,199 @@ impl ScoopApp {
             .collect();
 
         ui.scroll().fill().px(24).py(16).gap(10).children(|ui| {
+            ui.tabs(
+                &mut self.buckets_tab,
+                &[(0usize, "全部软件源"), (1usize, "local 自定义清单")],
+            )
+            .line();
+
+            if self.buckets_tab == 1 {
+                let manifests = self.local_manifests.clone();
+                let local_dir = local_bucket_dir(&self.scoop_root);
+                let danger = ui.theme().danger;
+                let mut open_editor: Option<(String, PathBuf)> = None;
+                let mut save_editor = false;
+                let mut close_editor = false;
+
+                section_header(ui, &format!("local 自定义软件清单（{}）", manifests.len()));
+                card_group(ui, |ui| {
+                    ui.row().w_fill().px(16).py(13).gap(12).children(|ui| {
+                        ui.column().w_fill().gap(2).children(|ui| {
+                            ui.text("纯 Rust 并发版本检测与清单编辑").font_medium();
+                            ui.text("管理通过「链接安装」或手动放入 buckets\\local\\bucket 的自定义软件清单。")
+                                .text_sm()
+                                .muted();
+                        });
+                        ui.row().gap(6).children(|ui| {
+                            if ui
+                                .button("打开目录")
+                                .icon(IconName::FolderOpen)
+                                .ghost()
+                                .small()
+                                .clicked()
+                            {
+                                pending = Some(UiAction::OpenDir(local_dir.clone()));
+                            }
+                            if ui
+                                .button("检测全部更新")
+                                .icon(IconName::Refresh)
+                                .primary()
+                                .small()
+                                .disabled(busy || manifests.is_empty())
+                                .clicked()
+                            {
+                                pending = Some(UiAction::CheckLocalManifests(None));
+                            }
+                        });
+                    });
+                });
+
+                if manifests.is_empty() {
+                    ui.empty("local 软件源暂无清单")
+                        .icon(IconName::FileJson)
+                        .description("前往「链接安装」粘贴任意 GitHub Releases 链接即可自动生成清单。");
+                } else {
+                    card_group(ui, |ui| {
+                        for (idx, item) in manifests.iter().enumerate() {
+                            if idx > 0 {
+                                row_divider(ui);
+                            }
+                            ui.key(&item.name, |ui| {
+                                ui.row().w_fill().px(16).py(12).gap(14).children(|ui| {
+                                    ui.column().w_fill().gap(4).children(|ui| {
+                                        ui.row().gap(8).children(|ui| {
+                                            ui.text(&item.name).font_medium();
+                                            ui.badge(&item.version);
+                                            if item.github_repo.is_some() && item.has_autoupdate {
+                                                ui.badge("GitHub 自动检测").primary();
+                                            }
+                                        });
+                                        let desc = if item.description.is_empty() {
+                                            item.github_repo
+                                                .as_deref()
+                                                .unwrap_or("自定义本地清单")
+                                        } else {
+                                            item.description.as_str()
+                                        };
+                                        ui.text(desc).text_sm().muted().truncate();
+                                    });
+                                    ui.row().gap(6).children(|ui| {
+                                        if ui
+                                            .button("检测")
+                                            .icon(IconName::Refresh)
+                                            .ghost()
+                                            .small()
+                                            .disabled(busy)
+                                            .clicked()
+                                        {
+                                            pending = Some(UiAction::CheckLocalManifests(Some(
+                                                item.name.clone(),
+                                            )));
+                                        }
+                                        if ui
+                                            .button("编辑")
+                                            .icon(IconName::Edit)
+                                            .outline()
+                                            .small()
+                                            .clicked()
+                                        {
+                                            open_editor =
+                                                Some((item.name.clone(), item.path.clone()));
+                                        }
+                                        if ui
+                                            .button("删除")
+                                            .icon(IconName::Trash)
+                                            .ghost()
+                                            .small()
+                                            .disabled(busy)
+                                            .clicked()
+                                        {
+                                            pending = Some(UiAction::DeleteLocalManifest {
+                                                name: item.name.clone(),
+                                                path: item.path.clone(),
+                                            });
+                                        }
+                                    });
+                                });
+                            });
+                        }
+                    });
+                }
+
+                if let Some((edit_name, edit_path)) = self.editing_local_manifest.clone() {
+                    section_header(ui, &format!("编辑清单：{edit_name}.json"));
+                    card_group(ui, |ui| {
+                        ui.column().w_fill().p(16).gap(10).children(|ui| {
+                            ui.text(edit_path.display().to_string())
+                                .mono()
+                                .text_sm()
+                                .muted()
+                                .truncate();
+                            ui.text_input(&mut self.local_editor_json)
+                                .multiline(16)
+                                .w_fill();
+                            if let Some(ref err) = self.local_editor_error {
+                                ui.text(err).text_sm().text_color(danger);
+                            }
+                            ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                                if ui.button("取消").ghost().small().clicked() {
+                                    close_editor = true;
+                                }
+                                if ui
+                                    .button("保存清单")
+                                    .icon(IconName::Save)
+                                    .primary()
+                                    .small()
+                                    .clicked()
+                                {
+                                    save_editor = true;
+                                }
+                            });
+                        });
+                    });
+                }
+
+                if let Some((name, path)) = open_editor {
+                    match read_local_manifest_raw(&path) {
+                        Ok(raw) => {
+                            self.editing_local_manifest = Some((name, path));
+                            self.local_editor_json = raw;
+                            self.local_editor_error = None;
+                        }
+                        Err(err) => {
+                            ui.toast("读取清单失败").description(err).danger();
+                        }
+                    }
+                }
+                if save_editor {
+                    if let Some((name, path)) = self.editing_local_manifest.clone() {
+                        match save_local_manifest_raw(&path, &self.local_editor_json) {
+                            Ok(pretty) => {
+                                self.local_editor_json = pretty;
+                                self.local_editor_error = None;
+                                self.local_manifests = list_local_manifests(&self.scoop_root);
+                                self.scanning = true;
+                                spawn_scan(
+                                    self.scoop_root.clone(),
+                                    self.tx.clone(),
+                                    ui.waker(),
+                                );
+                                ui.toast(format_args!("已保存 {name}.json")).success();
+                            }
+                            Err(err) => {
+                                self.local_editor_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                if close_editor {
+                    self.editing_local_manifest = None;
+                    self.local_editor_json.clear();
+                    self.local_editor_error = None;
+                }
+                return;
+            }
+
             section_header(ui, &format!("已添加的软件源（{}）", details.len()));
             card_group(ui, |ui| {
                 if details.is_empty() {
@@ -4321,6 +4567,12 @@ mod tests {
             ctx.frame(&mut target, &mut app);
             ctx.frame(&mut target, &mut app);
         }
+
+        // Also render local manifests tab inside Buckets page
+        app.set_page(NavPage::Buckets);
+        app.buckets_tab = 1;
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
 
         // Also render Backup & Migration tab inside Cleanup page
         app.set_page(NavPage::Cleanup);

@@ -464,30 +464,42 @@ fn read_scoop_proxy() -> Option<String> {
 }
 
 fn http_get(url: &str, extra_headers: &[(&str, &str)]) -> Result<String, String> {
-    let mut cmd = Command::new("curl.exe");
-    cmd.args([
-        "--silent",
-        "--show-error",
-        "--fail",
-        "--location",
-        "--max-time",
-        "15",
-        "-H",
-        "User-Agent: scoop-manager/0.1",
-    ]);
-    if let Some(proxy) = read_scoop_proxy() {
-        cmd.arg("-x").arg(proxy);
-    }
-    for (k, v) in extra_headers {
-        cmd.arg("-H").arg(format!("{k}: {v}"));
-    }
-    cmd.arg(url);
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
+    let run_once = |ipv4: bool| -> Result<std::process::Output, String> {
+        let mut cmd = Command::new("curl.exe");
+        cmd.args([
+            "--silent",
+            "--show-error",
+            "--fail",
+            "--location",
+            "--max-time",
+            "15",
+            "-H",
+            "User-Agent: scoop-manager/0.1",
+        ]);
+        if ipv4 {
+            cmd.arg("--ipv4");
+        }
+        if let Some(proxy) = read_scoop_proxy() {
+            cmd.arg("-x").arg(proxy);
+        }
+        for (k, v) in extra_headers {
+            cmd.arg("-H").arg(format!("{k}: {v}"));
+        }
+        cmd.arg(url);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.output().map_err(|e| format!("无法调用 curl.exe: {e}"))
+    };
 
-    let out = cmd
-        .output()
-        .map_err(|e| format!("无法调用 curl.exe: {e}"))?;
+    let mut out = run_once(true)?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+        if err.contains("could not resolve") || err.contains("failed to connect") {
+            if let Ok(retry) = run_once(false) {
+                out = retry;
+            }
+        }
+    }
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         return Err(if err.is_empty() {

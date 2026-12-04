@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use cpui::Waker;
 use serde_json::{Map, Value};
 
+use super::local_bucket::check_and_update_local_manifests_native;
 use super::models::{LogLine, ScoopSnapshot, TaskExpectation, TaskRequest, WorkerMessage};
 use super::release_parser::{enrich_installed_manifest_bins, fetch_and_parse_release};
 use super::scanner::load_snapshot;
@@ -625,60 +626,57 @@ fn sync_single_git_repo(
 }
 
 fn run_local_checkver(scoop_root: &Path) -> (bool, Vec<(String, bool)>, Duration) {
-    let start = Instant::now();
-    let script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
-                  $OutputEncoding = [System.Text.Encoding]::UTF8; \
-                  $cv = Join-Path $env:SCOOP 'apps\\scoop\\current\\bin\\checkver.ps1'; \
-                  $lb = Join-Path $env:SCOOP 'buckets\\local\\bucket'; \
-                  if ((Test-Path $cv) -and (Test-Path $lb)) { & $cv -Dir $lb -Update }";
+    check_and_update_local_manifests_native(scoop_root, None)
+}
 
-    let mut cmd = Command::new(find_powershell());
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-        script,
-    ])
-    .env("SCOOP", scoop_root);
+pub fn spawn_check_local_manifests(
+    scoop_root: PathBuf,
+    only_app: Option<String>,
+    tx: Sender<WorkerMessage>,
+    waker: Waker,
+) {
+    std::thread::spawn(move || {
+        let title = match only_app.as_deref() {
+            Some(name) => format!("检测 local 清单更新：{name}"),
+            None => String::from("并行检测全部 local 清单更新"),
+        };
+        let _ = tx.send(WorkerMessage::TaskStarted {
+            title: title.clone(),
+            quiet: false,
+        });
+        let _ = tx.send(WorkerMessage::TaskOutput(LogLine {
+            text: format!("> {title} (原生 Rust 并发)..."),
+            is_err: false,
+        }));
+        waker.wake();
 
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
-    if let Some(existing_path) = std::env::var_os("PATH") {
-        let shims = scoop_root.join("shims");
-        let mut paths = vec![shims];
-        paths.extend(std::env::split_paths(&existing_path));
-        if let Ok(joined) = std::env::join_paths(paths) {
-            cmd.env("PATH", joined);
+        let (ok, lines, elapsed) =
+            check_and_update_local_manifests_native(&scoop_root, only_app.as_deref());
+        for (text, is_err) in lines {
+            let _ = tx.send(WorkerMessage::TaskOutput(LogLine { text, is_err }));
         }
-    }
-
-    match cmd.output() {
-        Ok(out) => {
-            let mut lines = Vec::new();
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                let clean = strip_ansi(line);
-                if !clean.is_empty() {
-                    let is_err = is_error_output_line(&clean);
-                    lines.push((clean, is_err));
-                }
-            }
-            for line in String::from_utf8_lossy(&out.stderr).lines() {
-                let clean = strip_ansi(line);
-                if !clean.is_empty() {
-                    lines.push((clean, true));
-                }
-            }
-            (out.status.success(), lines, start.elapsed())
-        }
-        Err(err) => (
-            false,
-            vec![(format!("无法启动 checkver.ps1: {err}"), true)],
-            start.elapsed(),
-        ),
-    }
+        let _ = tx.send(WorkerMessage::TaskOutput(LogLine {
+            text: format!("> 检测完成，耗时 {:.2}s", elapsed.as_secs_f32()),
+            is_err: !ok,
+        }));
+        let post_snapshot = load_snapshot(&scoop_root);
+        let _ = tx.send(WorkerMessage::SnapshotReady(post_snapshot));
+        let _ = tx.send(WorkerMessage::TaskFinished {
+            title,
+            success: ok,
+            exit_code: Some(if ok { 0 } else { 1 }),
+            failure_reason: if ok {
+                None
+            } else {
+                Some(String::from("部分 local 清单检测失败，请查看任务输出"))
+            },
+            blocked_by_running: Vec::new(),
+            failed_request: None,
+            quiet: false,
+            was_bucket_sync: false,
+        });
+        waker.wake();
+    });
 }
 
 fn run_fast_parallel_sync(
@@ -733,15 +731,8 @@ fn run_fast_parallel_sync(
     }
 
     let bucket_count = git_targets.iter().filter(|(_, _, is_sc)| !*is_sc).count();
-    let checkver_script = scoop_root
-        .join("apps")
-        .join("scoop")
-        .join("current")
-        .join("bin")
-        .join("checkver.ps1");
     let local_bucket_manifests = scoop_root.join("buckets").join("local").join("bucket");
-    let run_checkver =
-        sync_local_checkver && checkver_script.is_file() && local_bucket_manifests.is_dir();
+    let run_checkver = sync_local_checkver && local_bucket_manifests.is_dir();
 
     let header = if run_checkver {
         format!("> 并行同步 Scoop、{bucket_count} 个软件源与 local 源 (IPv4 优先)...")
