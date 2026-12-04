@@ -13,7 +13,7 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[cfg(windows)]
-const DETACHED_PROCESS: u32 = 0x0000_0008;
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const APP_REPO_URL: &str = "https://github.com/cyscjl/scoop-manager";
@@ -38,6 +38,12 @@ pub struct StagedUpdate {
     pub version: String,
     pub staging_dir: PathBuf,
     pub staged_exe: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedUpdate {
+    pub version: String,
+    pub relaunch_exe: PathBuf,
 }
 
 pub fn select_self_update_asset(assets: &[ReleaseAsset]) -> Option<&ReleaseAsset> {
@@ -375,6 +381,113 @@ Remove-Item -LiteralPath '{dir}' -Recurse -Force -ErrorAction SilentlyContinue
     )
 }
 
+fn pick_backup_exe_path(target_exe: &Path) -> PathBuf {
+    let mut base = target_exe.as_os_str().to_os_string();
+    base.push(".old");
+    let primary = PathBuf::from(&base);
+    if !primary.exists() || fs::remove_file(&primary).is_ok() {
+        return primary;
+    }
+    let pid = std::process::id();
+    for idx in 1..=32u32 {
+        let mut alt = target_exe.as_os_str().to_os_string();
+        alt.push(format!(".old.{pid}.{idx}"));
+        let candidate = PathBuf::from(alt);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    primary
+}
+
+/// Replace `target_exe` in place while it may still be running on Windows.
+/// Windows NTFS permits renaming a running executable (`target.exe` -> `target.exe.old`)
+/// and writing the new binary to `target.exe` without terminating the process first.
+pub fn apply_staged_update_to_target(
+    staged_exe: &Path,
+    target_exe: &Path,
+    staging_dir: Option<&Path>,
+    version: &str,
+) -> Result<AppliedUpdate, String> {
+    if !staged_exe.is_file() || !is_valid_pe_exe(staged_exe) {
+        return Err(String::from("暂存的新版本文件无效或不是可执行程序 (.exe)"));
+    }
+
+    let backup_exe = pick_backup_exe_path(target_exe);
+    let mut moved_existing = false;
+    if target_exe.exists() {
+        fs::rename(target_exe, &backup_exe)
+            .map_err(|e| format!("重命名当前程序文件失败（可能缺少写入权限）: {e}"))?;
+        moved_existing = true;
+    }
+
+    if let Err(err) = fs::copy(staged_exe, target_exe) {
+        if moved_existing {
+            let _ = fs::rename(&backup_exe, target_exe);
+        }
+        return Err(format!("写入新版本程序失败: {err}"));
+    }
+
+    if let Some(dir) = staging_dir {
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    Ok(AppliedUpdate {
+        version: version.to_owned(),
+        relaunch_exe: target_exe.to_path_buf(),
+    })
+}
+
+pub fn apply_staged_update_in_place(staged: &StagedUpdate) -> Result<AppliedUpdate, String> {
+    let current_exe =
+        std::env::current_exe().map_err(|e| format!("无法获取当前可执行文件路径: {e}"))?;
+    apply_staged_update_to_target(
+        &staged.staged_exe,
+        &current_exe,
+        Some(&staged.staging_dir),
+        &staged.version,
+    )
+}
+
+pub fn parse_relaunch_wait_pid<I, S>(args: I) -> Option<u32>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        let s = arg.as_ref();
+        if s == "--relaunch-wait-pid" {
+            return iter.next().and_then(|v| v.as_ref().parse::<u32>().ok());
+        }
+        if let Some(rest) = s.strip_prefix("--relaunch-wait-pid=") {
+            return rest.parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+pub fn relaunch_executable_and_detach(exe_path: &Path, minimized: bool) -> Result<(), String> {
+    if !exe_path.is_file() {
+        return Err(format!("未找到新版本可执行文件：{}", exe_path.display()));
+    }
+    let mut cmd = Command::new(exe_path);
+    cmd.arg("--relaunch-wait-pid")
+        .arg(std::process::id().to_string());
+    if minimized {
+        cmd.arg("--minimized");
+    }
+    if let Some(dir) = exe_path.parent() {
+        cmd.current_dir(dir);
+    }
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("启动新版本程序失败: {e}"))
+}
+
 pub fn launch_self_update_helper(
     staged: &StagedUpdate,
     relaunch_minimized: bool,
@@ -403,8 +516,9 @@ pub fn launch_self_update_helper(
         "-File",
     ])
     .arg(&script_path);
+    // Do NOT combine DETACHED_PROCESS with CREATE_NO_WINDOW: PowerShell 5.1 exits silently without running scripts.
     #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+    cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
 
     cmd.spawn()
         .map_err(|e| format!("启动更新替换进程失败: {e}"))?;
@@ -417,7 +531,24 @@ pub fn cleanup_old_executable() {
         old_name.push(".old");
         let old_path = PathBuf::from(old_name);
         if old_path.is_file() {
-            let _ = fs::remove_file(old_path);
+            let _ = fs::remove_file(&old_path);
+        }
+        if let (Some(parent), Some(fname)) = (exe.parent(), exe.file_name().and_then(|n| n.to_str()))
+        {
+            let prefix = format!("{}.old.", fname.to_ascii_lowercase());
+            if let Ok(entries) = fs::read_dir(parent) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !path.is_file() {
+                        continue;
+                    }
+                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                        if name.to_ascii_lowercase().starts_with(&prefix) {
+                            let _ = fs::remove_file(path);
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -641,5 +772,54 @@ mod tests {
         assert!(script.contains("$targetPid = 4242"));
         assert!(script.contains("D:\\Apps\\scoop-manager.exe"));
         assert!(script.contains("--minimized"));
+    }
+
+    #[test]
+    fn apply_staged_update_to_target_renames_existing_and_writes_new_exe() {
+        let base = std::env::temp_dir().join(format!(
+            "scoop_mgr_live_update_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let staging = base.join("staging");
+        let install_dir = base.join("install");
+        fs::create_dir_all(&staging).unwrap();
+        fs::create_dir_all(&install_dir).unwrap();
+
+        let target_exe = install_dir.join("scoop-manager.exe");
+        let staged_exe = staging.join("scoop-manager.exe");
+        fs::write(&target_exe, b"MZ-old-binary").unwrap();
+        fs::write(&staged_exe, b"MZ-new-binary-1.2.1").unwrap();
+
+        let applied =
+            apply_staged_update_to_target(&staged_exe, &target_exe, Some(&staging), "1.2.1")
+                .unwrap();
+        assert_eq!(applied.version, "1.2.1");
+        assert_eq!(applied.relaunch_exe, target_exe);
+        assert_eq!(fs::read(&target_exe).unwrap(), b"MZ-new-binary-1.2.1");
+        assert_eq!(
+            fs::read(install_dir.join("scoop-manager.exe.old")).unwrap(),
+            b"MZ-old-binary"
+        );
+        assert!(!staging.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_relaunch_wait_pid_handles_both_flag_forms() {
+        assert_eq!(
+            parse_relaunch_wait_pid(["scoop-manager.exe", "--relaunch-wait-pid", "12345"]),
+            Some(12345)
+        );
+        assert_eq!(
+            parse_relaunch_wait_pid(["scoop-manager.exe", "--relaunch-wait-pid=67890", "--minimized"]),
+            Some(67890)
+        );
+        assert_eq!(parse_relaunch_wait_pid(["scoop-manager.exe", "--minimized"]), None);
+        assert_eq!(
+            parse_relaunch_wait_pid(["scoop-manager.exe", "--relaunch-wait-pid", "not-a-pid"]),
+            None
+        );
     }
 }

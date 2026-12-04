@@ -43,10 +43,12 @@ use crate::theme::{
 };
 use crate::tray::{
     capture_main_window, hide_main_window, hide_main_window_if_visible, is_force_quit_requested,
-    is_main_window_visible, wake_when_main_window_visible, TrayCommand, TrayController,
+    is_main_window_visible, request_force_quit, wake_when_main_window_visible, TrayCommand,
+    TrayController,
 };
 use crate::updater::{
-    launch_self_update_helper, AppUpdateInfo, APP_REPO_URL, APP_VERSION,
+    apply_staged_update_in_place, relaunch_executable_and_detach, AppUpdateInfo, AppliedUpdate,
+    APP_REPO_URL, APP_VERSION,
 };
 
 cpui::actions! {
@@ -55,6 +57,7 @@ cpui::actions! {
         Refresh = "refresh",
         ShowTasks = "show_tasks",
         OpenSettings = "open_settings",
+        RestartApp = "restart_app",
     }
 }
 
@@ -156,6 +159,7 @@ enum UiAction {
         manual: bool,
     },
     InstallAppUpdate,
+    RestartApp,
 }
 
 pub struct ScoopApp {
@@ -253,6 +257,7 @@ pub struct ScoopApp {
     app_update_checking: bool,
     app_update_installing: bool,
     app_update_info: Option<AppUpdateInfo>,
+    app_update_ready_restart: Option<AppliedUpdate>,
     app_update_error: Option<String>,
     pending_auto_install_app_update: bool,
 }
@@ -374,6 +379,7 @@ impl ScoopApp {
             app_update_checking: false,
             app_update_installing: false,
             app_update_info: None,
+            app_update_ready_restart: None,
             app_update_error: None,
             pending_auto_install_app_update: false,
         }
@@ -513,7 +519,9 @@ impl ScoopApp {
                 TrayCommand::CheckAppUpdate => {
                     self.open_settings();
                     self.settings_tab = SettingsTab::Releases;
-                    if self
+                    if self.app_update_ready_restart.is_some() {
+                        action = Some(UiAction::RestartApp);
+                    } else if self
                         .app_update_info
                         .as_ref()
                         .is_some_and(|i| i.has_update && i.download_url.is_some())
@@ -527,6 +535,7 @@ impl ScoopApp {
                     self.open_settings();
                 }
                 TrayCommand::Quit => {
+                    request_force_quit();
                     self.tray = None;
                     ui.quit();
                 }
@@ -704,20 +713,31 @@ impl ScoopApp {
                     self.app_update_installing = false;
                     ui.close_toast("app_self_update");
                     match result {
-                        Ok(staged) => {
-                            let relaunch_minimized = !is_main_window_visible();
-                            match launch_self_update_helper(&staged, relaunch_minimized) {
-                                Ok(()) => {
-                                    self.tray = None;
-                                    ui.quit();
+                        Ok(staged) => match apply_staged_update_in_place(&staged) {
+                            Ok(applied) => {
+                                let ver = applied.version.clone();
+                                self.app_update_ready_restart = Some(applied);
+                                if let Some(ref mut cur_info) = self.app_update_info {
+                                    cur_info.has_update = false;
                                 }
-                                Err(err) => {
-                                    ui.toast("启动自更新替换进程失败")
-                                        .description(err)
-                                        .danger();
+                                if is_main_window_visible() {
+                                    ui.toast(format_args!("Scoop Manager 已更新至 v{ver}"))
+                                        .description("已不关闭当前窗口完成就地替换，点击「立即重启」即可生效")
+                                        .success()
+                                        .action("立即重启", AppCommand::RestartApp);
+                                } else if let Some(ref tray) = self.tray {
+                                    tray.show_balloon(
+                                        &format!("Scoop Manager 已更新至 v{ver}"),
+                                        "新版本已就地更新完成，打开窗口或点击托盘即可重启生效",
+                                    );
                                 }
                             }
-                        }
+                            Err(err) => {
+                                ui.toast(format_args!("就地替换 v{} 失败", info.latest_version))
+                                    .description(err)
+                                    .danger();
+                            }
+                        },
                         Err(err) => {
                             ui.toast(format_args!("下载 v{} 更新失败", info.latest_version))
                                 .description(err)
@@ -758,6 +778,7 @@ impl ScoopApp {
                     blocked_by_running,
                     failed_request,
                     relaunched_apps,
+                    self_updated_to,
                     quiet,
                     was_bucket_sync,
                 } => {
@@ -770,6 +791,26 @@ impl ScoopApp {
 
                     if was_bucket_sync {
                         self.last_scoop_auto_check = Some(Instant::now());
+                    }
+
+                    if let Some(applied) = self_updated_to {
+                        let ver = applied.version.clone();
+                        self.app_update_ready_restart = Some(applied);
+                        if let Some(ref mut cur_info) = self.app_update_info {
+                            cur_info.has_update = false;
+                        }
+                        if is_main_window_visible() {
+                            ui.toast(format_args!("Scoop Manager 已更新至 v{ver}"))
+                                .description("已不关闭当前窗口完成更新，点击「立即重启」即可生效")
+                                .success()
+                                .action("立即重启", AppCommand::RestartApp);
+                        } else if let Some(ref tray) = self.tray {
+                            tray.show_balloon(
+                                &format!("Scoop Manager 已更新至 v{ver}"),
+                                "新版本已更新完成，打开窗口或点击托盘即可重启生效",
+                            );
+                        }
+                        continue;
                     }
 
                     if quiet {
@@ -1502,6 +1543,30 @@ impl ScoopApp {
                 .key("app_self_update")
                 .persistent();
                 spawn_stage_app_update(info, self.tx.clone(), ui.waker());
+            }
+            UiAction::RestartApp => {
+                let target_exe = self
+                    .app_update_ready_restart
+                    .as_ref()
+                    .map(|a| a.relaunch_exe.clone())
+                    .or_else(|| std::env::current_exe().ok());
+                match target_exe {
+                    Some(exe) => match relaunch_executable_and_detach(&exe, false) {
+                        Ok(()) => {
+                            request_force_quit();
+                            self.tray = None;
+                            ui.quit();
+                        }
+                        Err(err) => {
+                            ui.toast("重启应用失败").description(err).danger();
+                        }
+                    },
+                    None => {
+                        ui.toast("重启应用失败")
+                            .description("无法定位可执行文件路径，请手动重启应用")
+                            .danger();
+                    }
+                }
             }
         }
     }
@@ -3911,6 +3976,7 @@ impl ScoopApp {
         let mut startup_minimized_changed = false;
         let mut check_app_update_now = false;
         let mut install_app_update_now = false;
+        let mut restart_app_now = false;
 
         let aria2_installed = self
             .installed
@@ -4620,14 +4686,22 @@ impl ScoopApp {
                                     row_divider(ui);
 
                                     ui.row().w_fill().px(14).py(12).gap(12).children(|ui| {
-                                        let status_line = if self.app_update_installing {
-                                            String::from("正在下载并校验更新包，完成后将自动重启…")
+                                        let ready_restart_ver = self
+                                            .app_update_ready_restart
+                                            .as_ref()
+                                            .map(|a| a.version.clone());
+                                        let status_line = if let Some(ref ver) = ready_restart_ver {
+                                            format!(
+                                                "已就地更新至 v{ver}（当前运行 v{APP_VERSION}），重启应用后生效"
+                                            )
+                                        } else if self.app_update_installing {
+                                            String::from("正在下载并就地替换更新包，完成后将提示重启…")
                                         } else if self.app_update_checking {
                                             String::from("正在向 GitHub Releases 检测新版本…")
                                         } else if let Some(ref info) = self.app_update_info {
                                             if info.has_update {
                                                 format!(
-                                                    "发现新版本 v{}（当前 v{}），支持一键替换并重启",
+                                                    "发现新版本 v{}（当前 v{}），支持不关闭进程就地更新",
                                                     info.latest_version, info.current_version
                                                 )
                                             } else if info.no_release_published {
@@ -4644,10 +4718,11 @@ impl ScoopApp {
                                                 "基于纯 Rust 与 DEEIX-AI/cpui 构建的轻量桌面管理工具",
                                             )
                                         };
-                                        let has_app_update = self
-                                            .app_update_info
-                                            .as_ref()
-                                            .is_some_and(|i| i.has_update);
+                                        let has_app_update = ready_restart_ver.is_none()
+                                            && self
+                                                .app_update_info
+                                                .as_ref()
+                                                .is_some_and(|i| i.has_update);
                                         let can_direct_update = self
                                             .app_update_info
                                             .as_ref()
@@ -4659,9 +4734,19 @@ impl ScoopApp {
                                             ui.text(&status_line).text_sm().muted().truncate();
                                         });
                                         ui.row().gap(6).children(|ui| {
-                                            if has_app_update {
+                                            if ready_restart_ver.is_some() {
+                                                if ui
+                                                    .button("立即重启")
+                                                    .icon(IconName::RotateCcw)
+                                                    .primary()
+                                                    .small()
+                                                    .clicked()
+                                                {
+                                                    restart_app_now = true;
+                                                }
+                                            } else if has_app_update {
                                                 let upd_label = if can_direct_update {
-                                                    "立即更新并重启"
+                                                    "立即更新"
                                                 } else {
                                                     "前往 Releases"
                                                 };
@@ -4717,6 +4802,9 @@ impl ScoopApp {
         }
         if install_app_update_now {
             self.apply_action(UiAction::InstallAppUpdate, ui);
+        }
+        if restart_app_now {
+            self.apply_action(UiAction::RestartApp, ui);
         }
         if detect_proxy {
             match detect_windows_system_proxy() {
@@ -4840,6 +4928,9 @@ impl App for ScoopApp {
             } else {
                 self.open_settings();
             }
+        }
+        if ui.action(AppCommand::RestartApp) {
+            self.apply_action(UiAction::RestartApp, ui);
         }
 
         let t = ui.theme();
@@ -5018,12 +5109,27 @@ impl App for ScoopApp {
                             });
                         }
 
+                        let ready_restart_ver = self
+                            .app_update_ready_restart
+                            .as_ref()
+                            .map(|a| a.version.clone());
                         let available_app_ver = self
                             .app_update_info
                             .as_ref()
                             .filter(|i| i.has_update)
                             .map(|i| i.latest_version.clone());
-                        if let Some(ref new_ver) = available_app_ver {
+                        if let Some(ref ready_ver) = ready_restart_ver {
+                            if ui
+                                .button(format!("重启生效 v{ready_ver}"))
+                                .icon(IconName::RotateCcw)
+                                .primary()
+                                .small()
+                                .tooltip("新版本已就地更新完成，点击立即重启生效")
+                                .clicked()
+                            {
+                                self.apply_action(UiAction::RestartApp, ui);
+                            }
+                        } else if let Some(ref new_ver) = available_app_ver {
                             if ui
                                 .button(format!("新版本 v{new_ver}"))
                                 .icon(IconName::Download)

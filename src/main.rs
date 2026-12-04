@@ -5,11 +5,23 @@ use scoop_manager::app::{AppCommand, ScoopApp};
 use scoop_manager::icon::app_icon_bitmap;
 use scoop_manager::settings::load_app_settings;
 use scoop_manager::theme::build_themes;
-use scoop_manager::updater::cleanup_old_executable;
+use scoop_manager::tray::{acquire_single_instance, wait_for_process_exit};
+use scoop_manager::updater::{cleanup_old_executable, parse_relaunch_wait_pid};
 
 fn main() -> Result<(), cpui::Error> {
+    let args: Vec<String> = std::env::args().collect();
+    let relaunch_wait_pid = parse_relaunch_wait_pid(&args);
+    if let Some(prev_pid) = relaunch_wait_pid {
+        wait_for_process_exit(prev_pid, 10_000);
+    }
+
+    let wait_retries = if relaunch_wait_pid.is_some() { 30 } else { 0 };
+    let Some(_single_instance_guard) = acquire_single_instance(wait_retries) else {
+        return Ok(());
+    };
+
     cleanup_old_executable();
-    let start_minimized = std::env::args().any(|a| a == "--minimized" || a == "-m");
+    let start_minimized = args.iter().any(|a| a == "--minimized" || a == "-m");
     let settings = load_app_settings();
     let (light, dark) = build_themes(&settings);
 

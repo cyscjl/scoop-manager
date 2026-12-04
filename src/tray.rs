@@ -18,15 +18,21 @@ mod imp {
     use std::thread::JoinHandle;
 
     use cpui::Waker;
-    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT,
+        POINT, WPARAM,
+    };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Threading::{
+        CreateMutexW, OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
     use windows_sys::Win32::UI::Shell::{
         Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD,
         NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-        DispatchMessageW, EnumWindows, GetCursorPos, GetMessageW, GetWindowLongPtrW,
+        DispatchMessageW, EnumWindows, FindWindowW, GetCursorPos, GetMessageW, GetWindowLongPtrW,
         GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, LoadIconW,
         LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
         SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TrackPopupMenu, TranslateMessage,
@@ -42,6 +48,9 @@ mod imp {
     const WM_TRAY_ICON: u32 = WM_APP + 1;
     const WM_TRAY_UPDATE_TIP: u32 = WM_APP + 2;
     const WM_TRAY_BALLOON: u32 = WM_APP + 3;
+    const WM_TRAY_ACTIVATE_APP: u32 = WM_APP + 4;
+
+    const SINGLE_INSTANCE_MUTEX: &str = "Local\\ScoopManagerSingleInstanceMutex";
 
     const CMD_TOGGLE_WINDOW: usize = 1001;
     const CMD_UPDATES: usize = 1002;
@@ -178,6 +187,100 @@ mod imp {
                 PostMessageW(raw as HWND, WM_CLOSE, 0, 0);
             }
         }
+    }
+
+    pub struct SingleInstanceGuard {
+        handle: HANDLE,
+    }
+
+    impl Drop for SingleInstanceGuard {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                unsafe {
+                    CloseHandle(self.handle);
+                }
+                self.handle = null_mut();
+            }
+        }
+    }
+
+    pub fn wait_for_process_exit(pid: u32, timeout_ms: u32) {
+        if pid == 0 || pid == std::process::id() {
+            return;
+        }
+        unsafe {
+            let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+            if !handle.is_null() {
+                WaitForSingleObject(handle, timeout_ms);
+                CloseHandle(handle);
+            }
+        }
+    }
+
+    unsafe extern "system" fn enum_activate_other_main_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let self_pid = lparam as u32;
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 || pid == self_pid {
+            return 1;
+        }
+        let mut title_buf = [0u16; 128];
+        let len = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+        if len > 0 {
+            let title = String::from_utf16_lossy(&title_buf[..len as usize]);
+            if title == "Scoop Manager" {
+                ShowWindow(hwnd, SW_SHOW);
+                if IsIconic(hwnd) != 0 {
+                    ShowWindow(hwnd, SW_RESTORE);
+                }
+                SetForegroundWindow(hwnd);
+                return 0;
+            }
+        }
+        1
+    }
+
+    pub fn activate_existing_instance() {
+        unsafe {
+            let class_w = to_wide_null("ScoopManagerTrayClass");
+            let title_w = to_wide_null("ScoopManagerTrayHost");
+            let tray_hwnd = FindWindowW(class_w.as_ptr(), title_w.as_ptr());
+            if !tray_hwnd.is_null() {
+                let mut pid: u32 = 0;
+                GetWindowThreadProcessId(tray_hwnd, &mut pid);
+                if pid != 0 && pid != std::process::id() {
+                    PostMessageW(tray_hwnd, WM_TRAY_ACTIVATE_APP, 0, 0);
+                }
+            }
+            EnumWindows(
+                Some(enum_activate_other_main_window),
+                std::process::id() as LPARAM,
+            );
+        }
+    }
+
+    /// Acquires a per-user named mutex so only one Scoop Manager instance runs at a time.
+    /// Returns `None` if another instance is already running (after attempting to bring it to front).
+    pub fn acquire_single_instance(wait_retries: u32) -> Option<SingleInstanceGuard> {
+        let name = to_wide_null(SINGLE_INSTANCE_MUTEX);
+        for attempt in 0..=wait_retries {
+            unsafe {
+                let handle = CreateMutexW(null(), 0, name.as_ptr());
+                if handle.is_null() {
+                    // If OS failed to create mutex unexpectedly, do not block startup.
+                    return Some(SingleInstanceGuard { handle: null_mut() });
+                }
+                if GetLastError() != ERROR_ALREADY_EXISTS {
+                    return Some(SingleInstanceGuard { handle });
+                }
+                CloseHandle(handle);
+            }
+            if attempt < wait_retries {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+        activate_existing_instance();
+        None
     }
 
     struct TrayShared {
@@ -394,6 +497,14 @@ mod imp {
                     {
                         show_balloon_icon(hwnd, &title, &body);
                     }
+                }
+                0
+            }
+            WM_TRAY_ACTIVATE_APP => {
+                show_main_window();
+                if let Some(data) = ptr.as_ref() {
+                    let _ = data.shared.tx.send(TrayCommand::ShowWindow);
+                    data.shared.waker.wake();
                 }
                 0
             }
@@ -615,6 +726,12 @@ mod imp {
         false
     }
     pub fn request_force_quit() {}
+    pub struct SingleInstanceGuard;
+    pub fn wait_for_process_exit(_pid: u32, _timeout_ms: u32) {}
+    pub fn activate_existing_instance() {}
+    pub fn acquire_single_instance(_wait_retries: u32) -> Option<SingleInstanceGuard> {
+        Some(SingleInstanceGuard)
+    }
 
     pub struct TrayController;
 
@@ -634,7 +751,8 @@ mod imp {
 }
 
 pub use imp::{
-    capture_main_window, hide_main_window, hide_main_window_if_visible, is_force_quit_requested,
-    is_main_window_visible, request_force_quit, show_main_window, wake_when_main_window_visible,
-    TrayController,
+    acquire_single_instance, activate_existing_instance, capture_main_window, hide_main_window,
+    hide_main_window_if_visible, is_force_quit_requested, is_main_window_visible,
+    request_force_quit, show_main_window, wait_for_process_exit, wake_when_main_window_visible,
+    SingleInstanceGuard, TrayController,
 };

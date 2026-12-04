@@ -14,7 +14,7 @@ use super::models::{LogLine, ScoopSnapshot, TaskExpectation, TaskRequest, Worker
 use super::online_search::search_scoop_online;
 use super::release_parser::{enrich_installed_manifest_bins, fetch_and_parse_release};
 use super::scanner::load_snapshot;
-use crate::updater::{check_app_update, download_and_stage_update, AppUpdateInfo};
+use crate::updater::{check_app_update, download_and_stage_update, AppUpdateInfo, AppliedUpdate};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -194,7 +194,7 @@ pub fn evaluate_task_outcome(
         if trimmed.eq_ignore_ascii_case("Update failed.") {
             saw_update_failed = true;
         }
-        if trimmed.contains("are still running") {
+        if trimmed.contains("are still running") && !trimmed.contains("ignore this condition") {
             saw_running_skip = true;
             if let Some(app) = extract_quoted_running_app(trimmed) {
                 if !blocked.iter().any(|b| b.eq_ignore_ascii_case(&app)) {
@@ -853,6 +853,7 @@ pub fn spawn_check_local_manifests(
             blocked_by_running: Vec::new(),
             failed_request: None,
             relaunched_apps: Vec::new(),
+            self_updated_to: None,
             quiet: false,
             was_bucket_sync: false,
         });
@@ -1028,6 +1029,7 @@ fn run_fast_parallel_sync(
         blocked_by_running: Vec::new(),
         failed_request: if all_git_ok { None } else { Some(request) },
         relaunched_apps: Vec::new(),
+        self_updated_to: None,
         quiet,
         was_bucket_sync: true,
     });
@@ -1074,25 +1076,116 @@ pub fn spawn_stage_app_update(info: AppUpdateInfo, tx: Sender<WorkerMessage>, wa
     });
 }
 
-fn build_ps_script(request: &TaskRequest) -> String {
+fn extract_scoop_app_from_exe_path(scoop_root: &Path, exe_path: &Path) -> Option<String> {
+    let norm = |p: &Path| {
+        let s = p.to_string_lossy().replace('/', "\\");
+        let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        stripped.trim_end_matches('\\').to_owned()
+    };
+    let apps_prefix = format!("{}\\apps\\", norm(scoop_root)).to_ascii_lowercase();
+    let exe_norm = norm(exe_path);
+    let exe_lower = exe_norm.to_ascii_lowercase();
+    if !exe_lower.starts_with(&apps_prefix) {
+        return None;
+    }
+    let rest = &exe_norm[apps_prefix.len()..];
+    let app_name = rest.split('\\').next()?.trim();
+    if validate_token(app_name) && !app_name.eq_ignore_ascii_case("scoop") {
+        Some(app_name.to_owned())
+    } else {
+        None
+    }
+}
+
+pub fn current_self_scoop_app(scoop_root: &Path) -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    if let Some(app) = extract_scoop_app_from_exe_path(scoop_root, &exe) {
+        return Some(app);
+    }
+    if let Ok(canon) = fs::canonicalize(&exe) {
+        if let Some(app) = extract_scoop_app_from_exe_path(scoop_root, &canon) {
+            return Some(app);
+        }
+    }
+    None
+}
+
+fn arg_matches_app(arg: &str, app_name: &str) -> bool {
+    let bare = arg.rsplit('/').next().unwrap_or(arg);
+    bare.eq_ignore_ascii_case(app_name)
+}
+
+fn build_ps_script(request: &TaskRequest, self_app: Option<&str>) -> String {
     let mut parts = vec![
         String::from("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8"),
         String::from("$OutputEncoding = [System.Text.Encoding]::UTF8"),
     ];
 
+    let self_pid = std::process::id();
     for app in &request.kill_apps_first {
-        if validate_token(app) {
+        if validate_token(app) && !self_app.is_some_and(|s| s.eq_ignore_ascii_case(app)) {
             parts.push(format!(
                 "Write-Host '> 正在关闭占用进程: {app}...'; \
                  $appDir = [System.IO.Path]::GetFullPath((Join-Path $env:SCOOP 'apps\\{app}')) + '\\'; \
-                 $procs = Get-Process | Where-Object {{ $_.Path -and $_.Path.StartsWith($appDir, [System.StringComparison]::OrdinalIgnoreCase) }}; \
+                 $procs = Get-Process | Where-Object {{ $_.Id -ne $PID -and $_.Id -ne {self_pid} -and $_.Path -and $_.Path.StartsWith($appDir, [System.StringComparison]::OrdinalIgnoreCase) }}; \
                  foreach ($p in $procs) {{ taskkill /F /T /PID $p.Id 2>$null | Out-Null; Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }}; \
                  Start-Sleep -Milliseconds 700"
             ));
         }
     }
 
-    parts.push(format!("scoop {}", request.scoop_args.join(" ")));
+    let is_app_update = request
+        .scoop_args
+        .first()
+        .is_some_and(|a| a.eq_ignore_ascii_case("update"))
+        && request.scoop_args.len() > 1;
+
+    let mut handled_with_self_update = false;
+    if is_app_update {
+        if let Some(self_name) = self_app {
+            let mut flags = Vec::new();
+            let mut other_apps = Vec::new();
+            let mut self_targets = Vec::new();
+            for arg in &request.scoop_args[1..] {
+                if arg.starts_with('-') {
+                    flags.push(arg.as_str());
+                } else if arg_matches_app(arg, self_name) {
+                    self_targets.push(arg.as_str());
+                } else {
+                    other_apps.push(arg.as_str());
+                }
+            }
+            if !self_targets.is_empty() {
+                handled_with_self_update = true;
+                if !other_apps.is_empty() {
+                    let mut cmd_parts = vec!["scoop", "update"];
+                    cmd_parts.extend(flags.iter().copied());
+                    cmd_parts.extend(other_apps.iter().copied());
+                    parts.push(cmd_parts.join(" "));
+                }
+                let mut self_cmd = vec!["scoop", "update"];
+                self_cmd.extend(flags.iter().copied());
+                self_cmd.extend(self_targets.iter().copied());
+                let self_cmd_str = self_cmd.join(" ");
+                parts.push(format!(
+                    "Write-Host '> 检测到正在更新当前运行中的 {self_name}，将在不关闭进程的情况下就地更新...'; \
+                     $__prevIgnore = scoop config ignore_running_processes; \
+                     scoop config ignore_running_processes true | Out-Null; \
+                     $__selfUpdateExit = 0; \
+                     try {{ {self_cmd_str}; if ($null -ne $LASTEXITCODE) {{ $__selfUpdateExit = $LASTEXITCODE }} }} finally {{ \
+                       if ($__prevIgnore -is [bool]) {{ scoop config ignore_running_processes ($__prevIgnore.ToString().ToLowerInvariant()) | Out-Null }} \
+                       elseif (\"$__prevIgnore\" -match '^(?i:true|false)$') {{ scoop config ignore_running_processes (\"$__prevIgnore\".ToLowerInvariant()) | Out-Null }} \
+                       else {{ scoop config rm ignore_running_processes | Out-Null }} \
+                     }}; \
+                     if ($__selfUpdateExit -ne 0) {{ exit $__selfUpdateExit }}"
+                ));
+            }
+        }
+    }
+
+    if !handled_with_self_update {
+        parts.push(format!("scoop {}", request.scoop_args.join(" ")));
+    }
 
     if request.sync_local_checkver {
         parts.push(String::from(
@@ -1162,6 +1255,7 @@ pub fn spawn_custom_ps_task(
                     blocked_by_running: Vec::new(),
                     failed_request: None,
                     relaunched_apps: Vec::new(),
+                    self_updated_to: None,
                     quiet: false,
                     was_bucket_sync: false,
                 });
@@ -1232,6 +1326,7 @@ pub fn spawn_custom_ps_task(
             blocked_by_running: Vec::new(),
             failed_request: None,
             relaunched_apps: Vec::new(),
+            self_updated_to: None,
             quiet: false,
             was_bucket_sync: false,
         });
@@ -1271,7 +1366,8 @@ pub fn spawn_scoop_task(
         }));
         waker.wake();
 
-        let ps_script = build_ps_script(&request);
+        let self_app = current_self_scoop_app(&scoop_root);
+        let ps_script = build_ps_script(&request, self_app.as_deref());
 
         let mut cmd = Command::new(find_powershell());
         cmd.args([
@@ -1311,6 +1407,7 @@ pub fn spawn_scoop_task(
                     blocked_by_running: Vec::new(),
                     failed_request: Some(request),
                     relaunched_apps: Vec::new(),
+                    self_updated_to: None,
                     quiet,
                     was_bucket_sync,
                 });
@@ -1442,12 +1539,34 @@ pub fn spawn_scoop_task(
         );
 
         if outcome.success && !request.cleanup_after_update.is_empty() {
+            let mut skipped_self_cleanup = false;
             let valid_cleanup: Vec<String> = request
                 .cleanup_after_update
                 .iter()
-                .filter(|n| validate_token(n))
+                .filter(|n| {
+                    if !validate_token(n) {
+                        return false;
+                    }
+                    if self_app
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(n))
+                    {
+                        skipped_self_cleanup = true;
+                        return false;
+                    }
+                    true
+                })
                 .cloned()
                 .collect();
+            if skipped_self_cleanup {
+                if let Some(ref s) = self_app {
+                    let _ = tx.send(WorkerMessage::TaskOutput(LogLine {
+                        text: format!("> 已跳过清理当前运行中的 {s} 旧版本，重启应用后可随时清理"),
+                        is_err: false,
+                    }));
+                    waker.wake();
+                }
+            }
             if !valid_cleanup.is_empty() {
                 let joined = valid_cleanup.join(" ");
                 let _ = tx.send(WorkerMessage::TaskOutput(LogLine {
@@ -1525,6 +1644,40 @@ pub fn spawn_scoop_task(
             waker.wake();
         }
 
+        let self_updated_to = if outcome.success {
+            self_app.as_deref().and_then(|self_name| {
+                let target_old = match &request.expectation {
+                    TaskExpectation::Updated { targets } => targets
+                        .iter()
+                        .find(|(n, _)| n.eq_ignore_ascii_case(self_name))
+                        .map(|(_, old_ver)| old_ver.as_str()),
+                    _ => None,
+                }?;
+                let inst = post_snapshot
+                    .installed
+                    .iter()
+                    .find(|a| a.name.eq_ignore_ascii_case(self_name))?;
+                if inst.version == target_old {
+                    return None;
+                }
+                let exe_name = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.file_name().map(|n| n.to_os_string()));
+                let current_dir_exe = exe_name
+                    .map(|name| scoop_root.join("apps").join(&inst.name).join("current").join(name))
+                    .filter(|p| p.is_file());
+                let relaunch_exe = current_dir_exe
+                    .or_else(|| inst.launch_exe.clone())
+                    .or_else(|| std::env::current_exe().ok())?;
+                Some(AppliedUpdate {
+                    version: inst.version.clone(),
+                    relaunch_exe,
+                })
+            })
+        } else {
+            None
+        };
+
         let _ = tx.send(WorkerMessage::SnapshotReady(post_snapshot));
         let _ = tx.send(WorkerMessage::TaskFinished {
             title,
@@ -1534,6 +1687,7 @@ pub fn spawn_scoop_task(
             blocked_by_running: outcome.blocked_by_running,
             failed_request: if outcome.success { None } else { Some(request) },
             relaunched_apps,
+            self_updated_to,
             quiet,
             was_bucket_sync,
         });
@@ -1994,5 +2148,68 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extract_scoop_app_from_exe_path_identifies_self_app() {
+        let root = Path::new(r"D:\scoop");
+        assert_eq!(
+            extract_scoop_app_from_exe_path(
+                root,
+                Path::new(r"D:\scoop\apps\scoop-manager\current\scoop-manager.exe"),
+            )
+            .as_deref(),
+            Some("scoop-manager")
+        );
+        assert_eq!(
+            extract_scoop_app_from_exe_path(
+                root,
+                Path::new(r"\\?\D:\Scoop\apps\scoop-manager\1.1.0\scoop-manager.exe"),
+            )
+            .as_deref(),
+            Some("scoop-manager")
+        );
+        assert_eq!(
+            extract_scoop_app_from_exe_path(root, Path::new(r"C:\Tools\scoop-manager.exe")),
+            None
+        );
+    }
+
+    #[test]
+    fn build_ps_script_wraps_self_scoop_update_without_killing_self() {
+        let req = TaskRequest {
+            title: "更新全部".into(),
+            scoop_args: vec!["update".into(), "git".into(), "scoop-manager".into()],
+            expectation: TaskExpectation::None,
+            kill_apps_first: vec!["scoop-manager".into(), "git".into()],
+            relaunch_apps_after: Vec::new(),
+            auto_shim_after_install: false,
+            sync_local_checkver: false,
+            cleanup_after_update: Vec::new(),
+            quiet: false,
+        };
+        let script = build_ps_script(&req, Some("scoop-manager"));
+        assert!(!script.contains("正在关闭占用进程: scoop-manager"));
+        assert!(script.contains("正在关闭占用进程: git"));
+        assert!(script.contains("scoop update git"));
+        assert!(script.contains("scoop config ignore_running_processes true"));
+        assert!(script.contains("scoop update scoop-manager"));
+        assert!(script.contains("finally"));
+    }
+
+    #[test]
+    fn evaluate_does_not_block_when_scoop_ignores_running_self_process() {
+        let lines = vec![
+            "Updating 'scoop-manager' (1.1.0 -> 1.2.0)".into(),
+            "WARN  The following instances of \"scoop-manager\" are still running. Scoop is configured to ignore this condition.".into(),
+            "'scoop-manager' (1.2.0) was installed successfully!".into(),
+        ];
+        let snap = mock_snapshot(vec![mock_app("scoop-manager", "1.2.0", None, false)]);
+        let exp = TaskExpectation::Updated {
+            targets: vec![("scoop-manager".into(), "1.1.0".into())],
+        };
+        let outcome = evaluate_task_outcome(true, &lines, &exp, &snap);
+        assert!(outcome.success);
+        assert!(outcome.blocked_by_running.is_empty());
     }
 }

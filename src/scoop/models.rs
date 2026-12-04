@@ -6,7 +6,7 @@ use serde::Deserialize;
 
 use super::online_search::OnlineBucketApp;
 use super::release_parser::ParsedRelease;
-use crate::updater::{AppUpdateInfo, StagedUpdate};
+use crate::updater::{AppUpdateInfo, AppliedUpdate, StagedUpdate};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
@@ -237,6 +237,7 @@ pub enum WorkerMessage {
         blocked_by_running: Vec<String>,
         failed_request: Option<TaskRequest>,
         relaunched_apps: Vec<String>,
+        self_updated_to: Option<AppliedUpdate>,
         quiet: bool,
         was_bucket_sync: bool,
     },
