@@ -4,14 +4,18 @@
 
 ## 特性
 
-- **纯 Rust 原生界面**：无 WebView / Electron 依赖，CPU 直接渲染，单文件 Release 体积约 5–6 MB。
-- **极速本地扫描**：使用 `rayon` 并行解析 Scoop 本地软件与 Bucket 清单，同时兼容 `scoop-manifest.json` / `manifest.json` 与 `scoop-install.json` / `install.json`。
+- **纯 Rust 原生界面**：无 WebView / Electron 依赖，CPU 直接渲染，单文件 Release 体积约 7–8 MB。
+- **极速本地扫描与高清图标**：使用 `rayon` 并行解析 Scoop 软件、Bucket 清单、磁盘占用与持久化目录，并通过 Win32 高清图标提取按当前系统 DPI 1:1 渲染应用真实图标。
+- **极速全并行刷新**：采用原生 Rust 多线程并发同步 Scoop 自身、所有 Git 软件源（IPv4 优先 + 自动回退）与 `local` 源（纯 Rust 并发查 GitHub Releases API），常规刷新无需启动 PowerShell。
 - **完整日常管理**：
-  - **已安装**：按软件源筛选、排序、版本更新、侧滑详情页（支持 `scoop hold` 版本锁定、打开安装目录、访问主页与查看 Notes）、卸载确认弹窗（可选 `-p` 清理 `persist` 数据）。
-  - **可更新**：查看待更新软件、一键全部更新；同步软件源时联动执行 Scoop `checkver.ps1` 检查 `local` 源新版本。
-  - **搜索安装**：本地全量 Bucket 快速关键词搜索与一键安装。
-  - **链接安装**：粘贴 GitHub / GitLab / Gitea / Codeberg 仓库或 Releases 链接，自动识别并优先推荐 Windows x64 便携版资产、提取官方 SHA256、生成标准 Scoop Manifest 写入 `local` 软件源并一键安装；解压后自动识别主程序 `.exe` 生成 Shim 与 GUI 开始菜单快捷方式。
-  - **任务输出**：后台无黑框执行 Scoop 命令，实时流式输出并过滤 ANSI 转义字符；针对 Scoop 检测到运行中进程跳过更新却返回退出码 `0` 的情况，自动校验真实版本变化并弹出「关闭占用进程并重试」提示。
+  - **已安装**：一键「打开」GUI 主程序（支持 UAC 提权）或 CLI 终端、按软件源筛选、支持按名称/可更新/占用空间/最近更新排序、侧滑详情页（支持 `scoop hold` 版本锁定、历史旧版本一键回滚切换、打开安装目录与 `persist` 数据目录、复制命令/打开终端、创建桌面快捷方式与查看 Notes）、卸载确认弹窗（可选 `-p` 清理 `persist` 数据）。
+  - **可更新**：查看待更新软件、一键全部更新与快速并行同步软件源。
+  - **搜索安装**：支持本地全量 Bucket 极速搜索，以及切换 **全网在线搜索（`scoop.sh`）** 检索未添加源并一键「加源并安装」。
+  - **链接安装**：粘贴 GitHub / GitLab / Gitea / Codeberg 仓库或 Releases 链接，自动识别并优先推荐 Windows x64 便携版资产、提取官方 SHA-256、生成标准 Scoop Manifest 写入 `local` 软件源并一键安装；解压后自动识别主程序 `.exe` 生成 Shim 与 GUI 开始菜单快捷方式。
+  - **软件源管理 & `local` 清单管理**：查看各软件源状态、一键添加官方常用源或自定义 Git 源、内置多行 JSON 编辑器直接编辑/检测/删除 `buckets\local` 清单。
+  - **清理与迁移**：统计 `cache` 下载缓存与残留旧版本占用并支持一键清理；支持一键导出含 `local` 自定义清单的完整备份包（兼容原生 `scoop export`），换机时自动对比差异一键恢复。
+  - **环境体检（Checkup）**：可视化检查 Windows 长路径、开发者模式、根目录规范、`git`/`7zip`/`aria2`、GitHub Token 与 Defender 排除建议，提供一键安装或修复入口。
+  - **任务输出**：后台无黑框执行 Scoop 命令，实时流式输出并过滤 ANSI 转义字符；自动识别更新/清理时的运行中进程与文件占用，支持按进程树关闭占用进程并一键重试。
 - **桌面常驻与自动化**：
   - **状态栏托管（系统托盘）**：常驻 Windows 右下角托盘，支持关闭隐藏到后台、右键快捷操作与系统气泡提醒。
   - **开机自启动**：免管理员写入当前用户启动项，支持 `--minimized` 开机静默驻留托盘。

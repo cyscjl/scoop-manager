@@ -74,7 +74,7 @@ pub fn select_self_update_asset(assets: &[ReleaseAsset]) -> Option<&ReleaseAsset
 pub fn check_app_update() -> Result<AppUpdateInfo, String> {
     match fetch_and_parse_release(APP_RELEASES_URL) {
         Ok(parsed) => {
-            let has_update = is_version_newer(APP_VERSION, &parsed.version);
+            let has_update = is_version_newer(&parsed.version, APP_VERSION);
             let best_asset = select_self_update_asset(&parsed.assets);
             let release_url = if parsed.tag_name.is_empty() {
                 APP_RELEASES_URL.to_owned()
