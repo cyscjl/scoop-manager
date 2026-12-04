@@ -87,6 +87,16 @@ pub fn card_group(ui: &mut Ui<'_>, children: impl FnOnce(&mut Ui<'_>)) {
     ui.container(style).children(children);
 }
 
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
 /// Sleek Linear/macOS-style micro-chip with a crisp 5px color dot and soft tinted fill (no harsh border).
 pub fn dot_chip(ui: &mut Ui<'_>, text: &str, dark_dot: u32, dark_fg: u32, light_fg: u32) {
     let t = ui.theme();
@@ -97,10 +107,11 @@ pub fn dot_chip(ui: &mut Ui<'_>, text: &str, dark_dot: u32, dark_fg: u32, light_
         let c = Color::hex(light_fg);
         (c, c, c.alpha(0.09))
     };
+    let display = truncate_chars(text, 24);
     ui.container(Style::row().px(6).py(1).gap(5).bg(bg).rounded(5))
         .children(|ui| {
             ui.container(Style::default().w(5).h(5).rounded(9999).bg(dot));
-            ui.text(text).text_sm().text_color(fg);
+            ui.text(&display).text_sm().text_color(fg);
         });
 }
 
@@ -142,9 +153,10 @@ pub fn version_pill(ui: &mut Ui<'_>, version: &str) {
     } else {
         (Color::hex(0x0f172a).alpha(0.05), Color::hex(0x475569))
     };
+    let display = truncate_chars(version, 20);
     ui.container(Style::row().px(6).py(1).bg(bg).rounded(5))
         .children(|ui| {
-            ui.text(version).mono().text_sm().text_color(fg);
+            ui.text(&display).mono().text_sm().text_color(fg);
         });
 }
 

@@ -1578,7 +1578,7 @@ impl ScoopApp {
                             }
 
                             ui.column().w_fill().gap(4).children(|ui| {
-                                ui.row().gap(6).children(|ui| {
+                                ui.flow().w_fill().gap(6).children(|ui| {
                                     ui.text(&app.name).font_medium();
                                     if let Some(ref latest) = app.latest_version {
                                         if !app.held {
@@ -1747,7 +1747,7 @@ impl ScoopApp {
                         ui.key(&app.name, |ui| {
                             ui.row().w_fill().px(16).py(13).gap(16).children(|ui| {
                                 ui.column().w_fill().gap(4).children(|ui| {
-                                    ui.row().gap(8).children(|ui| {
+                                    ui.flow().w_fill().gap(6).children(|ui| {
                                         ui.text(&app.name).font_medium();
                                         if let Some(ref latest) = app.latest_version {
                                             ui.badge(format_args!("{} → {}", app.version, latest))
@@ -1808,7 +1808,7 @@ impl ScoopApp {
             card_group(ui, |ui| {
                 ui.row().w_fill().px(12).py(10).gap(10).children(|ui| {
                     let placeholder = if self.discover_mode == 1 {
-                        "输入关键词全网检索所有 Scoop 软件源（如 neovim、ffmpeg、obsidian）…"
+                        "搜索全网 Scoop 软件（如 neovim、ffmpeg、obsidian）…"
                     } else {
                         "输入软件名、描述，或直接粘贴 Git Releases 链接…"
                     };
@@ -1892,10 +1892,10 @@ impl ScoopApp {
                             .iter()
                             .any(|b| b.eq_ignore_ascii_case(&item.bucket_name));
                         ui.key((&item.bucket_repo, &item.name), |ui| {
-                            ui.row().w_fill().px(16).py(13).gap(16).children(|ui| {
+                            ui.row().w_fill().px(16).py(13).gap(14).children(|ui| {
                                 ui.column().w_fill().gap(4).children(|ui| {
-                                    ui.row().gap(8).children(|ui| {
-                                        ui.text(&item.name).font_medium();
+                                    ui.flow().w_fill().gap(6).children(|ui| {
+                                        ui.text(&item.name).font_medium().truncate();
                                         if !item.version.is_empty() {
                                             version_pill(ui, &item.version);
                                         }
@@ -2015,8 +2015,8 @@ impl ScoopApp {
                         ui.key((&item.bucket, &item.name), |ui| {
                             ui.row().w_fill().px(16).py(13).gap(16).children(|ui| {
                                 ui.column().w_fill().gap(4).children(|ui| {
-                                    ui.row().gap(6).children(|ui| {
-                                        ui.text(&item.name).font_medium();
+                                    ui.flow().w_fill().gap(6).children(|ui| {
+                                        ui.text(&item.name).font_medium().truncate();
                                         version_pill(ui, &item.version);
                                         bucket_pill(ui, &item.bucket);
                                         if let Some(ref inst_v) = item.installed_version {
@@ -5012,9 +5012,21 @@ mod tests {
             ctx.frame(&mut target, &mut app);
         }
 
-        // Also render online search mode inside Discover page
+        // Also render online search mode inside Discover page with long tags/descriptions
         app.set_page(NavPage::Discover);
         app.discover_mode = 1;
+        app.online_total = 1;
+        app.online_results = vec![OnlineBucketApp {
+            name: "neovim-nightly-very-long-package-name".into(),
+            version: "0.13.0-dev-20261204-abcdef123456".into(),
+            description: "Vim-fork focused on extensibility and usability with an extra long description".into(),
+            homepage: Some("https://neovim.io/".into()),
+            license: Some("Apache-2.0".into()),
+            bucket_name: "very_long_community_owner_scoop_bucket_repo".into(),
+            bucket_repo: "https://github.com/very_long_community_owner/scoop_bucket_repo".into(),
+            official: false,
+            stars: 427,
+        }];
         ctx.frame(&mut target, &mut app);
         ctx.frame(&mut target, &mut app);
 
