@@ -1,8 +1,9 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use cpui::{App, FileDialog, IconName, Key, Place, Side, Style, Ui, Window};
+use cpui::{App, Bitmap, FileDialog, IconName, Key, Place, Side, Style, Ui, Window};
 
 use crate::scoop::backup::{
     build_backup_bundle, build_restore_plan, build_restore_ps_script, export_backup_to_file,
@@ -17,9 +18,9 @@ use crate::scoop::release_parser::{
     save_manifest_to_local_bucket, ParsedRelease,
 };
 use crate::scoop::runner::{
-    launch_executable, open_directory, open_url, spawn_check_app_update, spawn_custom_ps_task,
-    spawn_parse_release, spawn_scan, spawn_scoop_task, spawn_stage_app_update, validate_bucket_url,
-    validate_token,
+    create_desktop_shortcut, launch_executable, open_directory, open_terminal_for_app, open_url,
+    spawn_check_app_update, spawn_custom_ps_task, spawn_parse_release, spawn_scan,
+    spawn_scoop_task, spawn_stage_app_update, validate_bucket_url, validate_token,
 };
 use crate::scoop::scanner::{
     format_bytes, resolve_scoop_root, search_bucket_entries, KNOWN_BUCKETS,
@@ -103,6 +104,16 @@ enum UiAction {
         exe_path: PathBuf,
         args: Option<String>,
     },
+    OpenTerminal {
+        name: String,
+        work_dir: PathBuf,
+        shims: Vec<String>,
+    },
+    CreateShortcut {
+        name: String,
+        exe_path: PathBuf,
+        args: Option<String>,
+    },
     OpenDetail(InstalledApp),
     PromptUninstall(String),
     GoToDiscoverWithQuery(String),
@@ -136,6 +147,7 @@ pub struct ScoopApp {
     buckets: Vec<String>,
     bucket_details: Vec<BucketDetail>,
     installed: Vec<InstalledApp>,
+    app_icons: HashMap<String, Bitmap>,
     bucket_entries: Vec<CachedBucketEntry>,
     cache_stats: CacheStats,
     old_versions: Vec<OldVersionEntry>,
@@ -254,6 +266,7 @@ impl ScoopApp {
             buckets: Vec::new(),
             bucket_details: Vec::new(),
             installed: Vec::new(),
+            app_icons: HashMap::new(),
             bucket_entries: Vec::new(),
             cache_stats: CacheStats::default(),
             old_versions: Vec::new(),
@@ -509,6 +522,7 @@ impl ScoopApp {
                     self.buckets = snap.buckets;
                     self.bucket_details = snap.bucket_details;
                     self.installed = snap.installed;
+                    self.app_icons = snap.app_icons;
                     self.bucket_entries = snap.bucket_entries;
                     self.cache_stats = snap.cache_stats;
                     self.old_versions = snap.old_versions;
@@ -1147,6 +1161,32 @@ impl ScoopApp {
                         .danger();
                 }
             }
+            UiAction::OpenTerminal {
+                name,
+                work_dir,
+                shims,
+            } => {
+                if let Err(err) = open_terminal_for_app(&self.scoop_root, &work_dir, &name, &shims)
+                {
+                    ui.toast(format_args!("无法为 {name} 打开终端"))
+                        .description(err)
+                        .danger();
+                }
+            }
+            UiAction::CreateShortcut {
+                name,
+                exe_path,
+                args,
+            } => match create_desktop_shortcut(&exe_path, args.as_deref(), &name) {
+                Ok(lnk) => {
+                    ui.toast("已创建桌面快捷方式")
+                        .description(lnk.display().to_string())
+                        .success();
+                }
+                Err(err) => {
+                    ui.toast("创建桌面快捷方式失败").description(err).danger();
+                }
+            },
             UiAction::OpenDetail(app) => {
                 self.detail_app = Some(app);
                 ui.open_dialog("app_detail");
@@ -1289,12 +1329,29 @@ impl ScoopApp {
             .cloned()
             .collect();
 
-        if self.installed_sort == 1 {
-            list.sort_by(|a, b| {
-                b.has_update
-                    .cmp(&a.has_update)
-                    .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
-            });
+        match self.installed_sort {
+            1 => {
+                list.sort_by(|a, b| {
+                    b.has_update
+                        .cmp(&a.has_update)
+                        .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+                });
+            }
+            2 => {
+                list.sort_by(|a, b| {
+                    b.disk_bytes
+                        .cmp(&a.disk_bytes)
+                        .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+                });
+            }
+            3 => {
+                list.sort_by(|a, b| {
+                    b.updated_epoch
+                        .cmp(&a.updated_epoch)
+                        .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+                });
+            }
+            _ => {}
         }
         list
     }
@@ -1336,13 +1393,40 @@ impl ScoopApp {
             section_header(ui, &format!("已安装软件（{count}）"));
 
             let busy = self.task_running;
+            let t = ui.theme();
+            let icon_box_bg = t.muted;
+            let icon_box_border = t.border;
+            let icon_muted = t.muted_foreground;
             card_group(ui, |ui| {
                 for (idx, app) in list.iter().enumerate() {
                     if idx > 0 {
                         row_divider(ui);
                     }
+                    let icon_bmp = self.app_icons.get(&app.name.to_ascii_lowercase()).cloned();
                     ui.key(&app.name, |ui| {
-                        ui.row().w_fill().px(16).py(13).gap(16).children(|ui| {
+                        ui.row().w_fill().px(16).py(13).gap(12).children(|ui| {
+                            if let Some(ref bmp) = icon_bmp {
+                                ui.image(bmp).size(28, 28);
+                            } else {
+                                let fallback_icon = if !app.shims.is_empty() {
+                                    IconName::Terminal
+                                } else {
+                                    IconName::Package
+                                };
+                                ui.container(
+                                    Style::row()
+                                        .w(28)
+                                        .h(28)
+                                        .center()
+                                        .bg(icon_box_bg)
+                                        .border(1, icon_box_border)
+                                        .rounded(6),
+                                )
+                                .children(|ui| {
+                                    ui.icon(fallback_icon).size(15).text_color(icon_muted);
+                                });
+                            }
+
                             ui.column().w_fill().gap(4).children(|ui| {
                                 ui.row().gap(8).children(|ui| {
                                     ui.text(&app.name).font_medium();
@@ -1358,6 +1442,9 @@ impl ScoopApp {
                                     }
                                     if let Some(ref b) = app.bucket {
                                         ui.badge(b);
+                                    }
+                                    if app.disk_bytes > 0 {
+                                        ui.text(format_bytes(app.disk_bytes)).text_sm().muted();
                                     }
                                     if app.held {
                                         ui.badge("已锁定").warning().icon(IconName::Lock);
@@ -1388,6 +1475,20 @@ impl ScoopApp {
                                             name: app.name.clone(),
                                             exe_path: exe.clone(),
                                             args: app.launch_args.clone(),
+                                        });
+                                    }
+                                } else if !app.shims.is_empty() {
+                                    if ui
+                                        .button("终端")
+                                        .icon(IconName::Terminal)
+                                        .ghost()
+                                        .small()
+                                        .clicked()
+                                    {
+                                        pending = Some(UiAction::OpenTerminal {
+                                            name: app.name.clone(),
+                                            work_dir: app.install_path.clone(),
+                                            shims: app.shims.clone(),
                                         });
                                     }
                                 }
@@ -2593,6 +2694,20 @@ impl ScoopApp {
                                 ui.spacer();
                                 ui.text(app.license.as_deref().unwrap_or("未标注")).text_sm();
                             });
+                            row_divider(ui);
+                            ui.row().w_fill().px(14).py(12).children(|ui| {
+                                ui.text("占用空间").muted();
+                                ui.spacer();
+                                ui.text(format_bytes(app.disk_bytes)).text_sm();
+                            });
+                            if let Some(ref updated) = app.updated_at {
+                                row_divider(ui);
+                                ui.row().w_fill().px(14).py(12).children(|ui| {
+                                    ui.text("更新时间").muted();
+                                    ui.spacer();
+                                    ui.text(updated).text_sm().muted();
+                                });
+                            }
                             if !app.other_versions.is_empty() {
                                 row_divider(ui);
                                 ui.column().w_fill().px(14).py(12).gap(8).children(|ui| {
@@ -2666,19 +2781,98 @@ impl ScoopApp {
                                         ui.text("主程序").font_medium();
                                         ui.text(&rel_display).mono().text_sm().muted().truncate();
                                     });
+                                    ui.row().gap(6).children(|ui| {
+                                        if ui
+                                            .button("桌面")
+                                            .icon(IconName::Plus)
+                                            .ghost()
+                                            .small()
+                                            .tooltip("创建桌面快捷方式")
+                                            .clicked()
+                                        {
+                                            pending = Some(UiAction::CreateShortcut {
+                                                name: app.name.clone(),
+                                                exe_path: exe.clone(),
+                                                args: app.launch_args.clone(),
+                                            });
+                                        }
+                                        if ui
+                                            .button("打开")
+                                            .icon(IconName::ExternalLink)
+                                            .outline()
+                                            .small()
+                                            .clicked()
+                                        {
+                                            pending = Some(UiAction::LaunchApp {
+                                                name: app.name.clone(),
+                                                exe_path: exe.clone(),
+                                                args: app.launch_args.clone(),
+                                            });
+                                        }
+                                    });
+                                });
+                                row_divider(ui);
+                            }
+                            if let Some(ref persist) = app.persist_path {
+                                ui.row().w_fill().px(14).py(12).gap(12).children(|ui| {
+                                    ui.column().w_fill().gap(2).children(|ui| {
+                                        ui.row().gap(6).children(|ui| {
+                                            ui.text("持久化数据 (persist)").font_medium();
+                                            ui.text(format_bytes(app.persist_bytes))
+                                                .text_sm()
+                                                .muted();
+                                        });
+                                        ui.text(persist.display().to_string())
+                                            .text_sm()
+                                            .muted()
+                                            .truncate();
+                                    });
                                     if ui
                                         .button("打开")
-                                        .icon(IconName::ExternalLink)
+                                        .icon(IconName::FolderOpen)
                                         .outline()
                                         .small()
                                         .clicked()
                                     {
-                                        pending = Some(UiAction::LaunchApp {
-                                            name: app.name.clone(),
-                                            exe_path: exe.clone(),
-                                            args: app.launch_args.clone(),
-                                        });
+                                        pending = Some(UiAction::OpenDir(persist.clone()));
                                     }
+                                });
+                                row_divider(ui);
+                            }
+                            if !app.shims.is_empty() {
+                                let shims_joined = app.shims.join(", ");
+                                let first_cmd = app.shims[0].clone();
+                                ui.row().w_fill().px(14).py(12).gap(12).children(|ui| {
+                                    ui.column().w_fill().gap(2).children(|ui| {
+                                        ui.text("命令 / Shim 入口").font_medium();
+                                        ui.text(&shims_joined).mono().text_sm().muted().truncate();
+                                    });
+                                    ui.row().gap(6).children(|ui| {
+                                        if ui
+                                            .button("复制")
+                                            .icon(IconName::Copy)
+                                            .ghost()
+                                            .small()
+                                            .tooltip("复制主命令名")
+                                            .clicked()
+                                        {
+                                            ui.copy_text(&first_cmd);
+                                            ui.toast(format_args!("已复制命令：{first_cmd}"));
+                                        }
+                                        if ui
+                                            .button("终端")
+                                            .icon(IconName::Terminal)
+                                            .outline()
+                                            .small()
+                                            .clicked()
+                                        {
+                                            pending = Some(UiAction::OpenTerminal {
+                                                name: app.name.clone(),
+                                                work_dir: app.install_path.clone(),
+                                                shims: app.shims.clone(),
+                                            });
+                                        }
+                                    });
                                 });
                                 row_divider(ui);
                             }
@@ -3924,7 +4118,12 @@ impl App for ScoopApp {
                         NavPage::Tasks => "任务输出",
                     };
                     let bucket_opts = self.bucket_select_options();
-                    let sort_opts = [(0usize, "按名称"), (1usize, "可更新优先")];
+                    let sort_opts = [
+                        (0usize, "按名称"),
+                        (1usize, "可更新优先"),
+                        (2usize, "按占用空间"),
+                        (3usize, "按最近更新"),
+                    ];
 
                     ui.row().w_fill().h(50).px(24).gap(8).children(|ui| {
                         ui.text("Scoop").muted();

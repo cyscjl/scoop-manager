@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 
+use cpui::Bitmap;
 use serde::Deserialize;
 
 use super::release_parser::ParsedRelease;
@@ -108,6 +110,12 @@ pub struct InstalledApp {
     pub install_path: PathBuf,
     pub launch_exe: Option<PathBuf>,
     pub launch_args: Option<String>,
+    pub disk_bytes: u64,
+    pub updated_epoch: u64,
+    pub updated_at: Option<String>,
+    pub persist_path: Option<PathBuf>,
+    pub persist_bytes: u64,
+    pub shims: Vec<String>,
     pub other_versions: Vec<String>,
     pub notes: Option<String>,
 }
@@ -166,6 +174,7 @@ pub struct ScoopSnapshot {
     pub buckets: Vec<String>,
     pub bucket_details: Vec<BucketDetail>,
     pub installed: Vec<InstalledApp>,
+    pub app_icons: HashMap<String, Bitmap>,
     pub bucket_entries: Vec<CachedBucketEntry>,
     pub cache_stats: CacheStats,
     pub old_versions: Vec<OldVersionEntry>,

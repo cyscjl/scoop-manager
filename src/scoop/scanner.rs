@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use cpui::Bitmap;
 use rayon::prelude::*;
 
 use super::models::{
@@ -9,6 +10,7 @@ use super::models::{
     RawInstallMeta, RawInstalledManifest, RawManifest, ScoopSnapshot,
 };
 use super::release_parser::is_gui_executable;
+use crate::icon::extract_exe_icon_bitmap;
 
 pub struct KnownBucketInfo {
     pub name: &'static str,
@@ -746,8 +748,71 @@ fn resolve_launch_target(
     (gui_exes.into_iter().next().map(|(p, _, _)| p), None)
 }
 
+fn extract_shim_names(manifest: &RawInstalledManifest, preferred_arch: Option<&str>) -> Vec<String> {
+    let mut raw_values = Vec::new();
+    if let Some(ref b) = manifest.bin {
+        raw_values.push(b);
+    }
+    if let Some(b) = arch_section(manifest, preferred_arch).and_then(|s| s.get("bin")) {
+        raw_values.push(b);
+    }
+
+    let mut names = Vec::new();
+    let mut push_unique = |candidate: &str| {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let clean = trimmed
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(trimmed);
+        let stem = Path::new(clean)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(clean)
+            .trim();
+        if !stem.is_empty() && !names.iter().any(|n: &String| n.eq_ignore_ascii_case(stem)) {
+            names.push(stem.to_owned());
+        }
+    };
+
+    for val in raw_values {
+        match val {
+            serde_json::Value::String(s) => push_unique(s),
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    match item {
+                        serde_json::Value::String(s) => push_unique(s),
+                        serde_json::Value::Array(tuple) => {
+                            if let Some(alias) = tuple.get(1).and_then(|v| v.as_str()) {
+                                push_unique(alias);
+                            } else if let Some(target) = tuple.first().and_then(|v| v.as_str()) {
+                                push_unique(target);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
+fn path_mtime_epoch(path: &Path) -> Option<u64> {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
 pub fn scan_installed(scoop_root: &Path, bucket_index: &[CachedBucketEntry]) -> Vec<InstalledApp> {
     let apps_dir = scoop_root.join("apps");
+    let persist_root = scoop_root.join("persist");
     let Ok(dir_entries) = fs::read_dir(&apps_dir) else {
         return Vec::new();
     };
@@ -757,134 +822,174 @@ pub fn scan_installed(scoop_root: &Path, bucket_index: &[CachedBucketEntry]) -> 
         by_name.entry(entry.name_lower.as_str()).or_default().push(entry);
     }
 
-    let mut apps = Vec::new();
+    let app_dirs: Vec<(String, PathBuf)> = dir_entries
+        .flatten()
+        .filter_map(|entry| {
+            let app_dir = entry.path();
+            if !app_dir.is_dir() {
+                return None;
+            }
+            let name = app_dir.file_name()?.to_str()?.to_owned();
+            if name.eq_ignore_ascii_case("scoop") || name.starts_with('.') {
+                return None;
+            }
+            Some((name, app_dir))
+        })
+        .collect();
 
-    for entry in dir_entries.flatten() {
-        let app_dir = entry.path();
-        if !app_dir.is_dir() {
-            continue;
-        }
-        let Some(name) = app_dir.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
-            continue;
-        };
-        if name.eq_ignore_ascii_case("scoop") || name.starts_with('.') {
-            continue;
-        }
-
-        let mut version_dirs = Vec::new();
-        if let Ok(sub) = fs::read_dir(&app_dir) {
-            for s in sub.flatten() {
-                let sp = s.path();
-                if sp.is_dir() {
-                    if let Some(vname) = sp.file_name().and_then(|n| n.to_str()) {
-                        if !vname.eq_ignore_ascii_case("current") {
-                            version_dirs.push(vname.to_owned());
+    let mut apps: Vec<InstalledApp> = app_dirs
+        .into_par_iter()
+        .map(|(name, app_dir)| {
+            let mut version_dirs = Vec::new();
+            if let Ok(sub) = fs::read_dir(&app_dir) {
+                for s in sub.flatten() {
+                    let sp = s.path();
+                    if sp.is_dir() {
+                        if let Some(vname) = sp.file_name().and_then(|n| n.to_str()) {
+                            if !vname.eq_ignore_ascii_case("current") {
+                                version_dirs.push(vname.to_owned());
+                            }
                         }
                     }
                 }
             }
-        }
-        version_dirs.sort_by(|a, b| {
-            if a == b {
-                std::cmp::Ordering::Equal
-            } else if is_version_newer(a, b) {
-                std::cmp::Ordering::Greater
+            version_dirs.sort_by(|a, b| {
+                if a == b {
+                    std::cmp::Ordering::Equal
+                } else if is_version_newer(a, b) {
+                    std::cmp::Ordering::Greater
+                } else {
+                    std::cmp::Ordering::Less
+                }
+            });
+
+            let current_dir = app_dir.join("current");
+            let active_dir = if current_dir.is_dir() {
+                current_dir
+            } else if let Some(last_ver) = version_dirs.last() {
+                app_dir.join(last_ver)
             } else {
-                std::cmp::Ordering::Less
-            }
-        });
+                app_dir.clone()
+            };
 
-        let current_dir = app_dir.join("current");
-        let active_dir = if current_dir.is_dir() {
-            current_dir
-        } else if let Some(last_ver) = version_dirs.last() {
-            app_dir.join(last_ver)
-        } else {
-            app_dir.clone()
-        };
+            let manifest: RawInstalledManifest =
+                read_first_existing_json(&active_dir, &["scoop-manifest.json", "manifest.json"])
+                    .unwrap_or_default();
+            let install_meta: RawInstallMeta =
+                read_first_existing_json(&active_dir, &["scoop-install.json", "install.json"])
+                    .unwrap_or_default();
 
-        let manifest: RawInstalledManifest =
-            read_first_existing_json(&active_dir, &["scoop-manifest.json", "manifest.json"])
-                .unwrap_or_default();
-        let install_meta: RawInstallMeta =
-            read_first_existing_json(&active_dir, &["scoop-install.json", "install.json"])
-                .unwrap_or_default();
+            let (launch_exe, launch_args) = resolve_launch_target(
+                &active_dir,
+                &name,
+                &manifest,
+                install_meta.architecture.as_deref(),
+            );
+            let shims = extract_shim_names(&manifest, install_meta.architecture.as_deref());
 
-        let (launch_exe, launch_args) = resolve_launch_target(
-            &active_dir,
-            &name,
-            &manifest,
-            install_meta.architecture.as_deref(),
-        );
+            let version = manifest
+                .version
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| {
+                    fs::canonicalize(&active_dir)
+                        .ok()
+                        .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_owned))
+                })
+                .or_else(|| version_dirs.last().cloned())
+                .unwrap_or_else(|| "unknown".to_owned());
 
-        let version = manifest
-            .version
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| {
-                fs::canonicalize(&active_dir)
-                    .ok()
-                    .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_owned))
-            })
-            .or_else(|| version_dirs.last().cloned())
-            .unwrap_or_else(|| "unknown".to_owned());
-
-        let bucket = install_meta.bucket.filter(|b| !b.trim().is_empty());
-        let held = install_meta.hold.unwrap_or(false);
-        let description = manifest
-            .description
-            .map(|d| d.into_joined(" "))
-            .unwrap_or_default();
-        let notes = manifest
-            .notes
-            .map(|n| n.into_joined("\n"))
-            .filter(|s| !s.is_empty());
-        let homepage = manifest.homepage.filter(|s| !s.trim().is_empty());
-        let license = manifest.license.and_then(|l| l.into_label());
-
-        let name_lower = name.to_ascii_lowercase();
-        let matched_bucket_entry = by_name.get(name_lower.as_str()).and_then(|candidates| {
-            if let Some(ref b) = bucket {
-                candidates
+            // Calculate disk usage across all non-junction version directories
+            let disk_bytes: u64 = if version_dirs.is_empty() {
+                dir_size_bytes(&active_dir)
+            } else {
+                version_dirs
                     .iter()
-                    .copied()
-                    .find(|c| c.bucket.eq_ignore_ascii_case(b))
-                    .or_else(|| candidates.first().copied())
-            } else {
-                candidates.first().copied()
-            }
-        });
+                    .map(|v| dir_size_bytes(&app_dir.join(v)))
+                    .sum()
+            };
 
-        let latest_version = matched_bucket_entry.and_then(|entry| {
-            if is_version_newer(&entry.version, &version) {
-                Some(entry.version.clone())
+            let updated_epoch = path_mtime_epoch(&active_dir.join("install.json"))
+                .or_else(|| path_mtime_epoch(&active_dir.join("manifest.json")))
+                .or_else(|| path_mtime_epoch(&active_dir))
+                .unwrap_or(0);
+            let updated_at = if updated_epoch > 0 {
+                Some(format_unix_epoch_local(updated_epoch as i64))
             } else {
                 None
+            };
+
+            let persist_candidate = persist_root.join(&name);
+            let (persist_path, persist_bytes) = if persist_candidate.is_dir() {
+                let sz = dir_size_bytes(&persist_candidate);
+                (Some(persist_candidate), sz)
+            } else {
+                (None, 0)
+            };
+
+            let bucket = install_meta.bucket.filter(|b| !b.trim().is_empty());
+            let held = install_meta.hold.unwrap_or(false);
+            let description = manifest
+                .description
+                .map(|d| d.into_joined(" "))
+                .unwrap_or_default();
+            let notes = manifest
+                .notes
+                .map(|n| n.into_joined("\n"))
+                .filter(|s| !s.is_empty());
+            let homepage = manifest.homepage.filter(|s| !s.trim().is_empty());
+            let license = manifest.license.and_then(|l| l.into_label());
+
+            let name_lower = name.to_ascii_lowercase();
+            let matched_bucket_entry = by_name.get(name_lower.as_str()).and_then(|candidates| {
+                if let Some(ref b) = bucket {
+                    candidates
+                        .iter()
+                        .copied()
+                        .find(|c| c.bucket.eq_ignore_ascii_case(b))
+                        .or_else(|| candidates.first().copied())
+                } else {
+                    candidates.first().copied()
+                }
+            });
+
+            let latest_version = matched_bucket_entry.and_then(|entry| {
+                if is_version_newer(&entry.version, &version) {
+                    Some(entry.version.clone())
+                } else {
+                    None
+                }
+            });
+            let has_update = latest_version.is_some() && !held;
+
+            let other_versions = version_dirs
+                .into_iter()
+                .filter(|v| v != &version)
+                .collect();
+
+            InstalledApp {
+                name,
+                version,
+                latest_version,
+                has_update,
+                bucket: bucket.or_else(|| matched_bucket_entry.map(|c| c.bucket.clone())),
+                description,
+                homepage,
+                license,
+                held,
+                install_path: active_dir,
+                launch_exe,
+                launch_args,
+                disk_bytes,
+                updated_epoch,
+                updated_at,
+                persist_path,
+                persist_bytes,
+                shims,
+                other_versions,
+                notes,
             }
-        });
-        let has_update = latest_version.is_some() && !held;
-
-        let other_versions = version_dirs
-            .into_iter()
-            .filter(|v| v != &version)
-            .collect();
-
-        apps.push(InstalledApp {
-            name,
-            version,
-            latest_version,
-            has_update,
-            bucket: bucket.or_else(|| matched_bucket_entry.map(|c| c.bucket.clone())),
-            description,
-            homepage,
-            license,
-            held,
-            install_path: active_dir,
-            launch_exe,
-            launch_args,
-            other_versions,
-            notes,
-        });
-    }
+        })
+        .collect();
 
     apps.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
     apps
@@ -893,6 +998,14 @@ pub fn scan_installed(scoop_root: &Path, bucket_index: &[CachedBucketEntry]) -> 
 pub fn load_snapshot(scoop_root: &Path) -> ScoopSnapshot {
     let (buckets, bucket_details, bucket_entries) = scan_buckets(scoop_root);
     let installed = scan_installed(scoop_root, &bucket_entries);
+    let app_icons: HashMap<String, Bitmap> = installed
+        .par_iter()
+        .filter_map(|app| {
+            let exe = app.launch_exe.as_ref()?;
+            let bmp = extract_exe_icon_bitmap(exe)?;
+            Some((app.name.to_ascii_lowercase(), bmp))
+        })
+        .collect();
     let last_update = read_last_update();
     let cache_stats = scan_cache(scoop_root);
     let old_versions = scan_old_versions(scoop_root, &installed);
@@ -902,6 +1015,7 @@ pub fn load_snapshot(scoop_root: &Path) -> ScoopSnapshot {
         buckets,
         bucket_details,
         installed,
+        app_icons,
         bucket_entries,
         cache_stats,
         old_versions,
@@ -1074,6 +1188,9 @@ mod tests {
                 .and_then(|p| p.file_name())
                 .and_then(|n| n.to_str());
             assert_eq!(exe_name, Some("7zFM.exe"));
+            assert!(sevenzip_inst.disk_bytes > 0);
+            assert!(sevenzip_inst.shims.iter().any(|s| s.eq_ignore_ascii_case("7z")));
+            assert!(snap.app_icons.contains_key("7zip"), "Expected extracted icon for 7zip");
         }
         if let Some(uv_inst) = snap.installed.iter().find(|a| a.name == "uv") {
             assert!(uv_inst.launch_exe.is_none());

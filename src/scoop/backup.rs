@@ -374,6 +374,12 @@ mod tests {
             install_path: PathBuf::from(r"D:\scoop\apps\demo\current"),
             launch_exe: None,
             launch_args: None,
+            disk_bytes: 0,
+            updated_epoch: 0,
+            updated_at: None,
+            persist_path: None,
+            persist_bytes: 0,
+            shims: Vec::new(),
             other_versions: Vec::new(),
             notes: None,
         }

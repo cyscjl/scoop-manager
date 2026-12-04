@@ -1399,6 +1399,120 @@ pub fn launch_executable(exe_path: &std::path::Path, raw_args: Option<&str>) -> 
     }
 }
 
+pub fn open_terminal_for_app(
+    scoop_root: &Path,
+    work_dir: &Path,
+    app_name: &str,
+    shims: &[String],
+) -> Result<(), String> {
+    let ps = find_powershell();
+    let dir = if work_dir.is_dir() {
+        work_dir.to_path_buf()
+    } else {
+        scoop_root.to_path_buf()
+    };
+    let banner = if shims.is_empty() {
+        format!("Write-Host 'Scoop 终端已就绪 ({app_name})' -ForegroundColor Cyan")
+    } else {
+        let safe_list: Vec<&str> = shims
+            .iter()
+            .filter(|s| validate_token(s))
+            .map(String::as_str)
+            .collect();
+        format!(
+            "Write-Host 'Scoop 终端 ({app_name}) - 可用命令: {}' -ForegroundColor Cyan",
+            safe_list.join(", ")
+        )
+    };
+
+    let mut cmd = Command::new("cmd.exe");
+    cmd.args(["/C", "start", "", ps, "-NoExit", "-Command", &banner])
+        .current_dir(&dir)
+        .env("SCOOP", scoop_root);
+    if let Some(existing_path) = std::env::var_os("PATH") {
+        let shims_dir = scoop_root.join("shims");
+        let mut paths = vec![shims_dir];
+        paths.extend(std::env::split_paths(&existing_path));
+        if let Ok(joined) = std::env::join_paths(paths) {
+            cmd.env("PATH", joined);
+        }
+    }
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("无法打开终端：{e}"))
+}
+
+pub fn create_desktop_shortcut(
+    exe_path: &Path,
+    raw_args: Option<&str>,
+    shortcut_name: &str,
+) -> Result<PathBuf, String> {
+    if !exe_path.is_file() {
+        return Err(format!("未找到可执行文件：{}", exe_path.display()));
+    }
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| String::from("无法定位桌面目录"))?;
+    let desktop = PathBuf::from(home).join("Desktop");
+    let clean_title: String = shortcut_name
+        .chars()
+        .filter(|c| !matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .collect();
+    let title = if clean_title.trim().is_empty() {
+        String::from("ScoopApp")
+    } else {
+        clean_title.trim().to_owned()
+    };
+    let lnk_path = desktop.join(format!("{title}.lnk"));
+    let work_dir = exe_path.parent().unwrap_or(exe_path);
+
+    fn ps_escape(s: &str) -> String {
+        s.replace('\'', "''")
+    }
+
+    let script = format!(
+        "$ws = New-Object -ComObject WScript.Shell; \
+         $s = $ws.CreateShortcut('{}'); \
+         $s.TargetPath = '{}'; \
+         $s.WorkingDirectory = '{}'; \
+         $s.IconLocation = '{},0'; \
+         $s.Arguments = '{}'; \
+         $s.Save()",
+        ps_escape(&lnk_path.display().to_string()),
+        ps_escape(&exe_path.display().to_string()),
+        ps_escape(&work_dir.display().to_string()),
+        ps_escape(&exe_path.display().to_string()),
+        ps_escape(raw_args.unwrap_or("").trim()),
+    );
+
+    let mut cmd = Command::new(find_powershell());
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        &script,
+    ]);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("无法调用 PowerShell 创建快捷方式：{e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(if err.is_empty() {
+            String::from("创建桌面快捷方式失败")
+        } else {
+            err
+        });
+    }
+    Ok(lnk_path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1411,6 +1525,7 @@ mod tests {
             buckets: vec!["main".into(), "arke".into()],
             bucket_details: Vec::new(),
             installed,
+            app_icons: std::collections::HashMap::new(),
             bucket_entries: Vec::new(),
             cache_stats: CacheStats::default(),
             old_versions: Vec::new(),
@@ -1431,6 +1546,12 @@ mod tests {
             install_path: PathBuf::from(r"D:\scoop\apps\arke\current"),
             launch_exe: Some(PathBuf::from(r"D:\scoop\apps\arke\current\arke.exe")),
             launch_args: None,
+            disk_bytes: 0,
+            updated_epoch: 0,
+            updated_at: None,
+            persist_path: None,
+            persist_bytes: 0,
+            shims: Vec::new(),
             other_versions: Vec::new(),
             notes: None,
         }
