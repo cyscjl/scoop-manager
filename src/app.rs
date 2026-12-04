@@ -111,6 +111,7 @@ enum UiAction {
         name: String,
         version: String,
     },
+    ResetApp(String),
     ExportBackup(PathBuf),
     ExecuteRestore,
     Uninstall {
@@ -1192,6 +1193,23 @@ impl ScoopApp {
                 let req = TaskRequest {
                     title: format!("切换 {name} 至 v{version}"),
                     scoop_args: vec!["reset".into(), format!("{name}@{version}")],
+                    expectation: TaskExpectation::None,
+                    kill_apps_first: Vec::new(),
+                    relaunch_apps_after: Vec::new(),
+                    auto_shim_after_install: false,
+                    sync_local_checkver: false,
+                    cleanup_after_update: Vec::new(),
+                    quiet: false,
+                };
+                spawn_scoop_task(self.scoop_root.clone(), req, self.tx.clone(), ui.waker());
+            }
+            UiAction::ResetApp(name) => {
+                if self.task_running || !validate_token(&name) {
+                    return;
+                }
+                let req = TaskRequest {
+                    title: format!("修复并重置 {name}"),
+                    scoop_args: vec!["reset".into(), name],
                     expectation: TaskExpectation::None,
                     kill_apps_first: Vec::new(),
                     relaunch_apps_after: Vec::new(),
@@ -3183,6 +3201,18 @@ impl ScoopApp {
                                                     bucket: bucket.to_owned(),
                                                 });
                                             }
+                                        }
+                                    }
+                                    CheckFixAction::ResetApp(app_name) => {
+                                        if ui
+                                            .button(label)
+                                            .icon(IconName::RotateCcw)
+                                            .primary()
+                                            .small()
+                                            .disabled(busy)
+                                            .clicked()
+                                        {
+                                            pending = Some(UiAction::ResetApp(app_name.clone()));
                                         }
                                     }
                                     CheckFixAction::CopyCommand(cmd_text) => {

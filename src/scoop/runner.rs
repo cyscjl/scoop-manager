@@ -95,6 +95,9 @@ pub fn is_error_output_line(line: &str) -> bool {
         || trimmed.contains("Running process detected, skip updating")
         || trimmed.contains("Access to the path")
         || trimmed.contains("being used by another process")
+        || trimmed.contains("Cannot open shim file for read")
+        || trimmed.contains("Could not read shim file")
+        || trimmed.eq_ignore_ascii_case("Update failed.")
 }
 
 pub fn normalize_task_output_line(
@@ -174,12 +177,22 @@ pub fn evaluate_task_outcome(
 ) -> TaskOutcome {
     let mut blocked = Vec::<String>::new();
     let mut saw_running_skip = false;
+    let mut saw_shim_read_error = false;
+    let mut saw_update_failed = false;
     let mut first_error: Option<String> = None;
 
     for line in lines {
         let trimmed = line.trim();
         if trimmed.starts_with("ERROR ") && first_error.is_none() {
             first_error = Some(trimmed.trim_start_matches("ERROR ").trim().to_owned());
+        }
+        if trimmed.contains("Cannot open shim file for read")
+            || trimmed.contains("Could not read shim file")
+        {
+            saw_shim_read_error = true;
+        }
+        if trimmed.eq_ignore_ascii_case("Update failed.") {
+            saw_update_failed = true;
         }
         if trimmed.contains("are still running") {
             saw_running_skip = true;
@@ -226,6 +239,22 @@ pub fn evaluate_task_outcome(
             failure_reason: Some(reason),
             blocked_by_running: blocked,
         };
+    }
+
+    if saw_shim_read_error && (!exit_ok || saw_update_failed) {
+        return TaskOutcome {
+            success: false,
+            failure_reason: Some(String::from(
+                "检测到 Scoop Shim 文件缺失或损坏（常见于 git.shim 残缺），请先关闭占用终端/IDE 后执行 scoop reset git 或在「环境体检」中一键修复",
+            )),
+            blocked_by_running: Vec::new(),
+        };
+    }
+
+    if saw_shim_read_error && first_error.is_none() {
+        first_error = Some(String::from(
+            "检测到 Scoop Shim 文件缺失或损坏（常见于 git.shim 残缺），请先关闭占用终端/IDE 后执行 scoop reset git 或在「环境体检」中一键修复",
+        ));
     }
 
     match expectation {
@@ -312,20 +341,135 @@ fn find_powershell() -> &'static str {
     "powershell.exe"
 }
 
-fn find_git(scoop_root: &Path) -> Option<PathBuf> {
-    let shim_git = scoop_root.join("shims").join("git.exe");
-    if shim_git.is_file() {
-        return Some(shim_git);
+pub fn is_shim_pair_healthy(shims_dir: &Path, exe_stem: &str) -> bool {
+    let shim_file = shims_dir.join(format!("{exe_stem}.shim"));
+    match fs::read_to_string(&shim_file) {
+        Ok(content) => !content.trim().is_empty(),
+        Err(_) => false,
     }
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join("git.exe");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
+}
+
+pub fn is_git_shim_broken(scoop_root: &Path) -> bool {
+    let shims_dir = scoop_root.join("shims");
+    shims_dir.join("git.exe").is_file() && !is_shim_pair_healthy(&shims_dir, "git")
+}
+
+pub fn find_broken_shims(scoop_root: &Path) -> Vec<String> {
+    let shims_dir = scoop_root.join("shims");
+    let Ok(entries) = fs::read_dir(&shims_dir) else {
+        return Vec::new();
+    };
+    let mut broken = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_exe = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+        if !is_exe {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !is_shim_pair_healthy(&shims_dir, stem) {
+            broken.push(stem.to_owned());
+        }
+    }
+    broken.sort_by_key(|s| s.to_ascii_lowercase());
+    broken
+}
+
+fn find_scoop_internal_git(scoop_root: &Path) -> Option<PathBuf> {
+    let git_current = scoop_root.join("apps").join("git").join("current");
+    for rel in [
+        &["ucrt64", "bin", "git.exe"][..],
+        &["clangarm64", "bin", "git.exe"][..],
+        &["mingw64", "bin", "git.exe"][..],
+        &["mingw32", "bin", "git.exe"][..],
+        &["cmd", "git.exe"][..],
+    ] {
+        let mut candidate = git_current.clone();
+        for seg in rel {
+            candidate.push(seg);
+        }
+        if candidate.is_file() {
+            return Some(candidate);
         }
     }
     None
+}
+
+fn find_git_cmd_dir_for_broken_shim(scoop_root: &Path) -> Option<PathBuf> {
+    let cmd_dir = scoop_root.join("apps").join("git").join("current").join("cmd");
+    if cmd_dir.join("git.exe").is_file() {
+        return Some(cmd_dir);
+    }
+    None
+}
+
+fn paths_match_ignore_case(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        p.to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .replace('/', "\\")
+            .to_ascii_lowercase()
+    };
+    norm(a) == norm(b)
+}
+
+fn find_git_with_path(scoop_root: &Path, path_env: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    // 1. Prefer real Scoop-installed git binary directly (immune to broken git.shim and supports ucrt64/clangarm64/mingw64)
+    if let Some(internal) = find_scoop_internal_git(scoop_root) {
+        return Some(internal);
+    }
+    // 2. Fall back to Scoop's git shim only when its paired git.shim is readable and non-empty
+    let shims_dir = scoop_root.join("shims");
+    let shim_git = shims_dir.join("git.exe");
+    if shim_git.is_file() && is_shim_pair_healthy(&shims_dir, "git") {
+        return Some(shim_git);
+    }
+    // 3. Scan PATH, skipping Scoop's own broken shim dir if git.shim is missing/unreadable
+    if let Some(path_var) = path_env {
+        for dir in std::env::split_paths(path_var) {
+            let candidate = dir.join("git.exe");
+            if !candidate.is_file() {
+                continue;
+            }
+            if paths_match_ignore_case(&dir, &shims_dir) && !is_shim_pair_healthy(&dir, "git") {
+                continue;
+            }
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn find_git(scoop_root: &Path) -> Option<PathBuf> {
+    find_git_with_path(scoop_root, std::env::var_os("PATH").as_deref())
+}
+
+fn build_scoop_child_path(
+    scoop_root: &Path,
+    existing_path: Option<&std::ffi::OsStr>,
+) -> Option<std::ffi::OsString> {
+    let mut paths = Vec::new();
+    // If shims\git.exe exists without a valid git.shim, Scoop's own Get-HelperPath falls back to
+    // shims\git.exe (especially on Git 2.56+ ucrt64) and deadlocks `scoop update`.
+    // Putting apps\git\current\cmd ahead of shims lets Scoop invoke real git.exe cleanly.
+    if is_git_shim_broken(scoop_root) {
+        if let Some(git_cmd_dir) = find_git_cmd_dir_for_broken_shim(scoop_root) {
+            paths.push(git_cmd_dir);
+        }
+    }
+    paths.push(scoop_root.join("shims"));
+    if let Some(existing) = existing_path {
+        paths.extend(std::env::split_paths(existing));
+    }
+    std::env::join_paths(paths).ok()
 }
 
 fn scoop_config_json_path() -> Option<PathBuf> {
@@ -996,13 +1140,10 @@ pub fn spawn_custom_ps_task(
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
 
-        if let Some(existing_path) = std::env::var_os("PATH") {
-            let shims = scoop_root.join("shims");
-            let mut paths = vec![shims];
-            paths.extend(std::env::split_paths(&existing_path));
-            if let Ok(joined) = std::env::join_paths(paths) {
-                cmd.env("PATH", joined);
-            }
+        if let Some(joined) =
+            build_scoop_child_path(&scoop_root, std::env::var_os("PATH").as_deref())
+        {
+            cmd.env("PATH", joined);
         }
 
         let mut child = match cmd.spawn() {
@@ -1148,13 +1289,10 @@ pub fn spawn_scoop_task(
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
 
-        if let Some(existing_path) = std::env::var_os("PATH") {
-            let shims = scoop_root.join("shims");
-            let mut paths = vec![shims];
-            paths.extend(std::env::split_paths(&existing_path));
-            if let Ok(joined) = std::env::join_paths(paths) {
-                cmd.env("PATH", joined);
-            }
+        if let Some(joined) =
+            build_scoop_child_path(&scoop_root, std::env::var_os("PATH").as_deref())
+        {
+            cmd.env("PATH", joined);
         }
 
         let mut child = match cmd.spawn() {
@@ -1771,5 +1909,90 @@ mod tests {
         assert!(should_retry_without_ipv4("fatal: unable to access 'https://...': Could not resolve host: github.com"));
         assert!(should_retry_without_ipv4("fatal: Failed to connect to github.com port 443"));
         assert!(!should_retry_without_ipv4("error: Your local changes to the following files would be overwritten by merge"));
+    }
+
+    #[test]
+    fn evaluate_diagnoses_broken_shim_update_deadlock() {
+        let lines = vec![
+            "Updating Scoop...".into(),
+            "Cannot open shim file for read.".into(),
+            "Could not read shim file.".into(),
+            "Invoke-GitLog: D:\\Scoop\\apps\\scoop\\current\\libexec\\scoop-update.ps1:144".into(),
+            "| Cannot bind argument to parameter 'CommitHash' because it is an empty string.".into(),
+            "Update failed.".into(),
+        ];
+        assert!(is_error_output_line("Cannot open shim file for read."));
+        assert!(is_error_output_line("Could not read shim file."));
+        assert!(is_error_output_line("Update failed."));
+
+        let snap = mock_snapshot(vec![mock_app("git", "2.55.0", Some("2.56.1.2"), true)]);
+        let exp = TaskExpectation::Updated {
+            targets: vec![("git".into(), "2.55.0".into())],
+        };
+        let outcome = evaluate_task_outcome(false, &lines, &exp, &snap);
+        assert!(!outcome.success);
+        let reason = outcome.failure_reason.unwrap();
+        assert!(reason.contains("Shim"), "unexpected reason: {reason}");
+        assert!(reason.contains("scoop reset git"), "unexpected reason: {reason}");
+    }
+
+    #[test]
+    fn find_git_and_child_path_bypass_broken_git_shim() {
+        let base = std::env::temp_dir().join(format!(
+            "scoop_mgr_git_shim_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let shims_dir = base.join("shims");
+        let ucrt_bin = base.join("apps").join("git").join("current").join("ucrt64").join("bin");
+        let cmd_dir = base.join("apps").join("git").join("current").join("cmd");
+        let fallback_dir = base.join("external_git");
+        fs::create_dir_all(&shims_dir).unwrap();
+        fs::create_dir_all(&ucrt_bin).unwrap();
+        fs::create_dir_all(&cmd_dir).unwrap();
+        fs::create_dir_all(&fallback_dir).unwrap();
+
+        // Orphaned git.exe without git.shim + healthy rg pair
+        fs::write(shims_dir.join("git.exe"), b"shim").unwrap();
+        fs::write(shims_dir.join("rg.exe"), b"shim").unwrap();
+        fs::write(shims_dir.join("rg.shim"), "path = \"D:\\\\scoop\\\\apps\\\\ripgrep\\\\current\\\\rg.exe\"\n").unwrap();
+        fs::write(ucrt_bin.join("git.exe"), b"real-ucrt-git").unwrap();
+        fs::write(cmd_dir.join("git.exe"), b"real-cmd-git").unwrap();
+        fs::write(fallback_dir.join("git.exe"), b"fallback-git").unwrap();
+
+        assert!(is_git_shim_broken(&base));
+        assert_eq!(find_broken_shims(&base), vec!["git"]);
+
+        // 1. Prefers apps\git\current\ucrt64\bin\git.exe over broken shim
+        assert_eq!(
+            find_git_with_path(&base, None).as_deref(),
+            Some(ucrt_bin.join("git.exe").as_path())
+        );
+
+        // 2. Child PATH prepends apps\git\current\cmd ahead of shims when git.shim is broken
+        let child_path = build_scoop_child_path(&base, Some(fallback_dir.as_os_str())).unwrap();
+        let parts: Vec<PathBuf> = std::env::split_paths(&child_path).collect();
+        assert_eq!(parts[0], cmd_dir);
+        assert_eq!(parts[1], shims_dir);
+
+        // 3. Even if internal apps\git\current is missing, broken shims\git.exe in PATH is skipped
+        fs::remove_dir_all(base.join("apps")).unwrap();
+        let path_with_broken_first =
+            std::env::join_paths([shims_dir.as_path(), fallback_dir.as_path()]).unwrap();
+        assert_eq!(
+            find_git_with_path(&base, Some(&path_with_broken_first)).as_deref(),
+            Some(fallback_dir.join("git.exe").as_path())
+        );
+
+        // 4. Once git.shim is restored, shim is healthy and preferred over external PATH
+        fs::write(shims_dir.join("git.shim"), "path = \"D:\\\\scoop\\\\apps\\\\git\\\\current\\\\cmd\\\\git.exe\"\n").unwrap();
+        assert!(!is_git_shim_broken(&base));
+        assert!(find_broken_shims(&base).is_empty());
+        assert_eq!(
+            find_git_with_path(&base, Some(&path_with_broken_first)).as_deref(),
+            Some(shims_dir.join("git.exe").as_path())
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

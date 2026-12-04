@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use super::runner::{find_broken_shims, is_git_shim_broken};
 use crate::settings::load_scoop_cli_config;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,6 +14,7 @@ pub enum CheckStatus {
 pub enum CheckFixAction {
     None,
     InstallApp(String),
+    ResetApp(String),
     CopyCommand(String),
     OpenUrl(String),
     OpenSettingsScoop,
@@ -179,31 +181,100 @@ pub fn run_environment_checkup(scoop_root: &Path) -> Vec<CheckupItem> {
         fix_action: CheckFixAction::None,
     });
 
-    // 4. Git helper
-    let has_git = scoop_root.join("apps").join("git").is_dir() || command_available(scoop_root, "git.exe");
+    // 4. Git helper & git.shim integrity
+    let git_app_installed = scoop_root.join("apps").join("git").is_dir();
+    let git_shim_broken = is_git_shim_broken(scoop_root);
+    let has_git = git_app_installed || command_available(scoop_root, "git.exe");
     items.push(CheckupItem {
         id: "git",
         title: String::from("Git 客户端"),
-        status: if has_git {
+        status: if has_git && !git_shim_broken {
             CheckStatus::Ok
         } else {
             CheckStatus::Warning
         },
-        detail: if has_git {
+        detail: if git_shim_broken {
+            String::from(
+                "检测到 shims\\git.exe 缺少配套的 git.shim（或文件不可读），会导致 scoop update 报 Cannot open shim file for read 并失败。",
+            )
+        } else if has_git {
             String::from("已就绪，支持并发同步 Scoop 软件源。")
         } else {
             String::from("未检测到 git.exe，无法更新或添加 Git 软件源。")
         },
-        fix_label: if has_git {
+        fix_label: if git_shim_broken {
+            if git_app_installed {
+                Some(String::from("一键修复 (scoop reset git)"))
+            } else {
+                Some(String::from("一键安装 git"))
+            }
+        } else if has_git {
             None
         } else {
             Some(String::from("一键安装 git"))
         },
-        fix_action: if has_git {
+        fix_action: if git_shim_broken {
+            if git_app_installed {
+                CheckFixAction::ResetApp(String::from("git"))
+            } else {
+                CheckFixAction::InstallApp(String::from("main/git"))
+            }
+        } else if has_git {
             CheckFixAction::None
         } else {
             CheckFixAction::InstallApp(String::from("main/git"))
         },
+    });
+
+    // 4b. Scoop shims integrity check (detect orphaned *.exe missing *.shim)
+    let broken_shims = find_broken_shims(scoop_root);
+    let (shim_status, shim_detail, shim_fix_label, shim_fix_action) = if broken_shims.is_empty() {
+        (
+            CheckStatus::Ok,
+            String::from("shims 目录下的可执行入口均配有正常的 .shim 配置文件。"),
+            None,
+            CheckFixAction::None,
+        )
+    } else {
+        let preview = if broken_shims.len() <= 5 {
+            broken_shims.join("、")
+        } else {
+            format!(
+                "{} 等 {} 个",
+                broken_shims[..5].join("、"),
+                broken_shims.len()
+            )
+        };
+        let detail = format!(
+            "检测到 {} 个残缺 Shim（缺少或无法读取 .shim 配置）：{preview}。直接调用会报 Cannot open shim file for read。",
+            broken_shims.len()
+        );
+        if broken_shims.len() == 1
+            && broken_shims[0].eq_ignore_ascii_case("git")
+            && git_app_installed
+        {
+            (
+                CheckStatus::Warning,
+                detail,
+                Some(String::from("一键修复 (scoop reset git)")),
+                CheckFixAction::ResetApp(String::from("git")),
+            )
+        } else {
+            (
+                CheckStatus::Warning,
+                detail,
+                Some(String::from("复制全量修复命令")),
+                CheckFixAction::CopyCommand(String::from("scoop reset *")),
+            )
+        }
+    };
+    items.push(CheckupItem {
+        id: "shims_integrity",
+        title: String::from("Scoop Shim 文件完整性"),
+        status: shim_status,
+        detail: shim_detail,
+        fix_label: shim_fix_label,
+        fix_action: shim_fix_action,
     });
 
     // 5. 7-Zip helper
@@ -329,9 +400,33 @@ mod tests {
     fn checkup_returns_all_core_diagnostics() {
         let root = resolve_scoop_root();
         let items = run_environment_checkup(&root);
-        assert!(items.len() >= 8);
+        assert!(items.len() >= 9);
         assert!(items.iter().any(|i| i.id == "long_paths"));
         assert!(items.iter().any(|i| i.id == "git"));
+        assert!(items.iter().any(|i| i.id == "shims_integrity"));
         assert!(items.iter().any(|i| i.id == "7zip"));
+    }
+
+    #[test]
+    fn checkup_flags_broken_git_shim_with_reset_fix() {
+        let base = std::env::temp_dir().join(format!(
+            "scoop_mgr_checkup_shim_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("shims")).unwrap();
+        std::fs::create_dir_all(base.join("apps").join("git").join("current")).unwrap();
+        std::fs::write(base.join("shims").join("git.exe"), b"shim").unwrap();
+
+        let items = run_environment_checkup(&base);
+        let git_item = items.iter().find(|i| i.id == "git").unwrap();
+        assert_eq!(git_item.status, CheckStatus::Warning);
+        assert_eq!(git_item.fix_action, CheckFixAction::ResetApp(String::from("git")));
+
+        let shim_item = items.iter().find(|i| i.id == "shims_integrity").unwrap();
+        assert_eq!(shim_item.status, CheckStatus::Warning);
+        assert_eq!(shim_item.fix_action, CheckFixAction::ResetApp(String::from("git")));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
