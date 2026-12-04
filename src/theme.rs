@@ -87,48 +87,43 @@ pub fn card_group(ui: &mut Ui<'_>, children: impl FnOnce(&mut Ui<'_>)) {
     ui.container(style).children(children);
 }
 
-pub fn color_pill(ui: &mut Ui<'_>, text: &str, dark_fg: u32, light_fg: u32) {
+/// Sleek Linear/macOS-style micro-chip with a crisp 5px color dot and soft tinted fill (no harsh border).
+pub fn dot_chip(ui: &mut Ui<'_>, text: &str, dark_dot: u32, dark_fg: u32, light_fg: u32) {
     let t = ui.theme();
-    let (fg, bg, border) = if t.is_dark() {
-        let c = Color::hex(dark_fg);
-        (c, c.alpha(0.14), c.alpha(0.28))
+    let (dot, fg, bg) = if t.is_dark() {
+        let d = Color::hex(dark_dot);
+        (d, Color::hex(dark_fg), d.alpha(0.11))
     } else {
         let c = Color::hex(light_fg);
-        (c, c.alpha(0.10), c.alpha(0.24))
+        (c, c, c.alpha(0.09))
     };
-    ui.container(
-        Style::row()
-            .px(8)
-            .py(2)
-            .bg(bg)
-            .border(1, border)
-            .rounded(9999),
-    )
-    .children(|ui| {
-        ui.text(text).text_sm().text_color(fg);
-    });
+    ui.container(Style::row().px(6).py(1).gap(5).bg(bg).rounded(5))
+        .children(|ui| {
+            ui.container(Style::default().w(5).h(5).rounded(9999).bg(dot));
+            ui.text(text).text_sm().text_color(fg);
+        });
 }
 
 pub fn bucket_pill(ui: &mut Ui<'_>, bucket: &str) {
     let lower = bucket.trim().to_ascii_lowercase();
-    let (dark_fg, light_fg) = match lower.as_str() {
-        "main" => (0x60a5fa, 0x2563eb),        // Sky Blue
-        "extras" => (0xc084fc, 0x7c3aed),      // Violet
-        "local" => (0x34d399, 0x059669),       // Emerald
-        "versions" => (0xfbbf24, 0xd97706),    // Amber
-        "nerd-fonts" => (0xf472b6, 0xdb2777),  // Pink
-        "java" => (0xfb923c, 0xea580c),        // Orange
-        "games" => (0x22d3ee, 0x0891b2),       // Cyan
-        "nonportable" => (0xfb7185, 0xe11d48), // Rose
-        "php" => (0x818cf8, 0x4f46e5),         // Indigo
+    let (dark_dot, dark_fg, light_fg) = match lower.as_str() {
+        "main" => (0x38bdf8, 0x7dd3fc, 0x0284c7),        // Sky Blue
+        "extras" => (0xa78bfa, 0xc4b5fd, 0x7c3aed),      // Soft Lavender
+        "local" => (0x34d399, 0x6ee7b7, 0x059669),       // Mint Emerald
+        "versions" => (0xfbbf24, 0xfcd34d, 0xd97706),    // Warm Amber
+        "nerd-fonts" => (0xf472b6, 0xf9a8d4, 0xdb2777),  // Soft Pink
+        "java" => (0xfb923c, 0xfdba74, 0xea580c),        // Tangerine
+        "games" => (0x22d3ee, 0x67e8f9, 0x0891b2),       // Cyan
+        "nonportable" => (0xfb7185, 0xfda4af, 0xe11d48), // Coral Rose
+        "php" => (0x818cf8, 0xa5b4fc, 0x4f46e5),         // Periwinkle
         _ => {
-            const PALETTE: &[(u32, u32)] = &[
-                (0x22d3ee, 0x0891b2), // Cyan
-                (0x818cf8, 0x4f46e5), // Indigo
-                (0xe879f9, 0xa21caf), // Fuchsia
-                (0xfb923c, 0xea580c), // Orange
-                (0xa3e635, 0x4d7c0f), // Lime
-                (0xfb7185, 0xe11d48), // Rose
+            const PALETTE: &[(u32, u32, u32)] = &[
+                (0xfb7185, 0xfda4af, 0xe11d48), // Coral Rose
+                (0x22d3ee, 0x67e8f9, 0x0891b2), // Cyan
+                (0x818cf8, 0xa5b4fc, 0x4f46e5), // Indigo
+                (0xe879f9, 0xf0abfc, 0xa21caf), // Orchid
+                (0xfb923c, 0xfdba74, 0xea580c), // Tangerine
+                (0xa3e635, 0xbef264, 0x4d7c0f), // Lime
             ];
             let hash = lower
                 .bytes()
@@ -136,20 +131,35 @@ pub fn bucket_pill(ui: &mut Ui<'_>, bucket: &str) {
             PALETTE[hash % PALETTE.len()]
         }
     };
-    color_pill(ui, bucket, dark_fg, light_fg);
+    dot_chip(ui, bucket, dark_dot, dark_fg, light_fg);
 }
 
+/// Subtle borderless monospace version tag (visually quiet so bucket & update badges stand out).
 pub fn version_pill(ui: &mut Ui<'_>, version: &str) {
-    color_pill(ui, version, 0xa5b4fc, 0x4f46e5); // Soft Indigo
+    let t = ui.theme();
+    let (bg, fg) = if t.is_dark() {
+        (Color::hex(0xffffff).alpha(0.05), Color::hex(0x9ca3af))
+    } else {
+        (Color::hex(0x0f172a).alpha(0.05), Color::hex(0x475569))
+    };
+    ui.container(Style::row().px(6).py(1).bg(bg).rounded(5))
+        .children(|ui| {
+            ui.text(version).mono().text_sm().text_color(fg);
+        });
 }
 
+/// Clean borderless monospace disk-size indicator (gently tinted amber only for large apps >= 200 MB).
 pub fn size_pill(ui: &mut Ui<'_>, label: &str, bytes: u64) {
     const MB: u64 = 1024 * 1024;
+    let t = ui.theme();
     if bytes >= 200 * MB {
-        color_pill(ui, label, 0xfbbf24, 0xb45309); // Amber for large apps
-    } else if bytes >= 50 * MB {
-        color_pill(ui, label, 0x67e8f9, 0x0e7490); // Cyan for medium apps
+        let fg = if t.is_dark() {
+            Color::hex(0xfbbf24).alpha(0.85)
+        } else {
+            Color::hex(0xb45309)
+        };
+        ui.text(label).mono().text_sm().text_color(fg);
     } else {
-        color_pill(ui, label, 0x94a3b8, 0x475569); // Clean Slate for lightweight apps
+        ui.text(label).mono().text_sm().muted();
     }
 }
