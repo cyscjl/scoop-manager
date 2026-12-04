@@ -91,7 +91,10 @@ pub fn is_error_output_line(line: &str) -> bool {
     let trimmed = line.trim_start();
     trimmed.starts_with("ERROR ")
         || trimmed.starts_with("fatal:")
+        || trimmed.starts_with("Remove-Item:")
         || trimmed.contains("Running process detected, skip updating")
+        || trimmed.contains("Access to the path")
+        || trimmed.contains("being used by another process")
 }
 
 pub fn normalize_task_output_line(
@@ -130,6 +133,32 @@ fn extract_quoted_running_app(line: &str) -> Option<String> {
     }
 }
 
+fn extract_app_from_locked_path(line: &str) -> Option<String> {
+    let lower = line.to_ascii_lowercase();
+    let is_lock_err = lower.contains("access to the path")
+        || lower.contains("is denied")
+        || lower.contains("being used by another process")
+        || line.contains("拒绝访问")
+        || line.contains("正由另一进程使用");
+    if !is_lock_err {
+        return None;
+    }
+
+    let marker_idx = lower
+        .find("\\apps\\")
+        .or_else(|| lower.find("/apps/"))?;
+    let rest = &line[marker_idx + 6..];
+    let app = rest
+        .split(['\\', '/', '\'', '"', ' '])
+        .next()?
+        .trim();
+    if validate_token(app) && !app.contains('/') && !app.eq_ignore_ascii_case("scoop") {
+        Some(app.to_owned())
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskOutcome {
     pub success: bool,
@@ -162,6 +191,12 @@ pub fn evaluate_task_outcome(
         }
         if trimmed.contains("Running process detected, skip updating") {
             saw_running_skip = true;
+        }
+        if let Some(app) = extract_app_from_locked_path(trimmed) {
+            saw_running_skip = true;
+            if !blocked.iter().any(|b| b.eq_ignore_ascii_case(&app)) {
+                blocked.push(app);
+            }
         }
     }
 
@@ -1669,6 +1704,21 @@ mod tests {
             normalize_scoop_proxy_for_git("currentuser@proxy.corp:8080").as_deref(),
             Some("http://:@proxy.corp:8080")
         );
+    }
+
+    #[test]
+    fn evaluate_detects_locked_file_access_denied_during_cleanup() {
+        let lines = vec![
+            "Removing 7zip: 25.01".into(),
+            "Remove-Item: D:\\scoop\\apps\\scoop\\current\\libexec\\scoop-cleanup.ps1:50".into(),
+            "| Access to the path 'D:\\scoop\\apps\\arke\\0.10.1\\arke.exe' is denied.".into(),
+            "Removing arke: 0.10.1".into(),
+        ];
+        let snap = mock_snapshot(vec![mock_app("arke", "0.11.0", None, false)]);
+        let outcome = evaluate_task_outcome(true, &lines, &TaskExpectation::None, &snap);
+        assert!(!outcome.success);
+        assert_eq!(outcome.blocked_by_running, vec!["arke"]);
+        assert!(outcome.failure_reason.unwrap().contains("arke"));
     }
 
     #[test]
