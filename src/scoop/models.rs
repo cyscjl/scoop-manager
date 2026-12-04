@@ -136,13 +136,39 @@ pub struct BucketApp {
     pub has_update: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BucketDetail {
+    pub name: String,
+    pub path: PathBuf,
+    pub remote_url: Option<String>,
+    pub is_git: bool,
+    pub manifest_count: usize,
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CacheStats {
+    pub file_count: usize,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OldVersionEntry {
+    pub app_name: String,
+    pub versions: Vec<String>,
+    pub total_bytes: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct ScoopSnapshot {
     pub scoop_root: PathBuf,
     pub last_update: Option<String>,
     pub buckets: Vec<String>,
+    pub bucket_details: Vec<BucketDetail>,
     pub installed: Vec<InstalledApp>,
     pub bucket_entries: Vec<CachedBucketEntry>,
+    pub cache_stats: CacheStats,
+    pub old_versions: Vec<OldVersionEntry>,
 }
 
 #[derive(Debug, Clone)]

@@ -5,10 +5,238 @@ use std::path::{Path, PathBuf};
 use rayon::prelude::*;
 
 use super::models::{
-    BucketApp, CachedBucketEntry, InstalledApp, RawInstallMeta, RawInstalledManifest, RawManifest,
-    ScoopSnapshot,
+    BucketApp, BucketDetail, CacheStats, CachedBucketEntry, InstalledApp, OldVersionEntry,
+    RawInstallMeta, RawInstalledManifest, RawManifest, ScoopSnapshot,
 };
 use super::release_parser::is_gui_executable;
+
+pub struct KnownBucketInfo {
+    pub name: &'static str,
+    pub description: &'static str,
+}
+
+pub const KNOWN_BUCKETS: &[KnownBucketInfo] = &[
+    KnownBucketInfo {
+        name: "main",
+        description: "Scoop 官方主软件源（常用命令行工具与运行时）",
+    },
+    KnownBucketInfo {
+        name: "extras",
+        description: "官方扩展软件源（桌面 GUI 软件与丰富工具生态）",
+    },
+    KnownBucketInfo {
+        name: "versions",
+        description: "历史版本与多版本并存（Node / Python / JDK 等）",
+    },
+    KnownBucketInfo {
+        name: "nerd-fonts",
+        description: "Nerd Fonts 编程等宽与图标字体集合",
+    },
+    KnownBucketInfo {
+        name: "java",
+        description: "OpenJDK / Adoptium / GraalVM / Zulu 等 Java 运行时",
+    },
+    KnownBucketInfo {
+        name: "games",
+        description: "开源游戏、启动器与模拟器工具",
+    },
+    KnownBucketInfo {
+        name: "nonportable",
+        description: "需要系统级安装或管理员权限的非便携软件",
+    },
+    KnownBucketInfo {
+        name: "php",
+        description: "PHP 解释器各版本与扩展",
+    },
+];
+
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub fn dir_size_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_file() {
+            total = total.saturating_add(meta.len());
+        } else if meta.is_dir() {
+            // Avoid recursing through Windows junctions/symlinks to prevent double counting
+            let Ok(sym_meta) = fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if !sym_meta.file_type().is_symlink() {
+                total = total.saturating_add(dir_size_bytes(&entry.path()));
+            }
+        }
+    }
+    total
+}
+
+fn read_git_origin_url(repo_dir: &Path) -> Option<String> {
+    let cfg_path = repo_dir.join(".git").join("config");
+    let raw = fs::read_to_string(cfg_path).ok()?;
+    let mut in_origin = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_origin = trimmed.eq_ignore_ascii_case("[remote \"origin\"]");
+            continue;
+        }
+        if in_origin {
+            if let Some((k, v)) = trimmed.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("url") {
+                    let url = v.trim();
+                    if !url.is_empty() {
+                        return Some(url.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn format_unix_epoch_local(secs: i64) -> String {
+    // Convert UTC epoch seconds to civil date/time (offset by local timezone on Windows)
+    let offset_secs = local_utc_offset_secs();
+    let adjusted = secs + offset_secs;
+    let days = adjusted.div_euclid(86_400);
+    let rem = adjusted.rem_euclid(86_400);
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+
+    // Civil from days (Howard Hinnant algorithm)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}")
+}
+
+#[cfg(windows)]
+fn local_utc_offset_secs() -> i64 {
+    #[repr(C)]
+    #[derive(Default)]
+    struct SystemTimeWin {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+    extern "system" {
+        fn GetLocalTime(lp_system_time: *mut SystemTimeWin);
+        fn GetSystemTime(lp_system_time: *mut SystemTimeWin);
+    }
+    fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+        let y = year - if month <= 2 { 1 } else { 0 };
+        let era = if y >= 0 { y } else { y - 399 } / 400;
+        let yoe = y - era * 400;
+        let m = month + if month > 2 { -3 } else { 9 };
+        let doy = (153 * m + 2) / 5 + day - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        era * 146_097 + doe - 719_468
+    }
+    let mut local = SystemTimeWin::default();
+    let mut utc = SystemTimeWin::default();
+    unsafe {
+        GetLocalTime(&mut local);
+        GetSystemTime(&mut utc);
+    }
+    let l = days_from_civil(local.year as i64, local.month as i64, local.day as i64) * 86_400
+        + local.hour as i64 * 3600
+        + local.minute as i64 * 60
+        + local.second as i64;
+    let u = days_from_civil(utc.year as i64, utc.month as i64, utc.day as i64) * 86_400
+        + utc.hour as i64 * 3600
+        + utc.minute as i64 * 60
+        + utc.second as i64;
+    let diff = l - u;
+    ((diff + if diff >= 0 { 30 } else { -30 }) / 60) * 60
+}
+
+#[cfg(not(windows))]
+fn local_utc_offset_secs() -> i64 {
+    0
+}
+
+fn path_mtime_label(path: &Path) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    let dur = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(format_unix_epoch_local(dur.as_secs() as i64))
+}
+
+fn scan_cache(scoop_root: &Path) -> CacheStats {
+    let cache_dir = scoop_root.join("cache");
+    let Ok(entries) = fs::read_dir(&cache_dir) else {
+        return CacheStats::default();
+    };
+    let mut stats = CacheStats::default();
+    for entry in entries.flatten() {
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                stats.file_count += 1;
+                stats.total_bytes = stats.total_bytes.saturating_add(meta.len());
+            }
+        }
+    }
+    stats
+}
+
+fn scan_old_versions(scoop_root: &Path, installed: &[InstalledApp]) -> Vec<OldVersionEntry> {
+    let apps_dir = scoop_root.join("apps");
+    let mut entries: Vec<OldVersionEntry> = installed
+        .par_iter()
+        .filter(|app| !app.other_versions.is_empty())
+        .map(|app| {
+            let app_dir = apps_dir.join(&app.name);
+            let total_bytes: u64 = app
+                .other_versions
+                .iter()
+                .map(|ver| dir_size_bytes(&app_dir.join(ver)))
+                .sum();
+            OldVersionEntry {
+                app_name: app.name.clone(),
+                versions: app.other_versions.clone(),
+                total_bytes,
+            }
+        })
+        .collect();
+    entries.sort_by(|a, b| {
+        b.total_bytes
+            .cmp(&a.total_bytes)
+            .then_with(|| a.app_name.to_ascii_lowercase().cmp(&b.app_name.to_ascii_lowercase()))
+    });
+    entries
+}
 
 const POPULAR_PACKAGES: &[&str] = &[
     "7zip",
@@ -123,13 +351,14 @@ fn collect_json_files(dir: &Path, skip_root_meta: bool, out: &mut Vec<PathBuf>) 
     }
 }
 
-pub fn scan_buckets(scoop_root: &Path) -> (Vec<String>, Vec<CachedBucketEntry>) {
+pub fn scan_buckets(scoop_root: &Path) -> (Vec<String>, Vec<BucketDetail>, Vec<CachedBucketEntry>) {
     let buckets_dir = scoop_root.join("buckets");
     let Ok(dir_entries) = fs::read_dir(&buckets_dir) else {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     };
 
     let mut bucket_names = Vec::new();
+    let mut bucket_details = Vec::new();
     let mut manifest_files: Vec<(String, PathBuf)> = Vec::new();
 
     for entry in dir_entries.flatten() {
@@ -152,12 +381,37 @@ pub fn scan_buckets(scoop_root: &Path) -> (Vec<String>, Vec<CachedBucketEntry>) 
         } else {
             collect_json_files(&path, true, &mut files);
         }
+        let manifest_count = files.len();
         for file in files {
             manifest_files.push((bucket_name.clone(), file));
         }
+
+        let is_git = path.join(".git").exists();
+        let remote_url = if is_git {
+            read_git_origin_url(&path)
+        } else {
+            None
+        };
+        let updated_at = if is_git {
+            path_mtime_label(&path.join(".git").join("FETCH_HEAD"))
+                .or_else(|| path_mtime_label(&path.join(".git").join("logs").join("HEAD")))
+                .or_else(|| path_mtime_label(&path))
+        } else {
+            path_mtime_label(&nested).or_else(|| path_mtime_label(&path))
+        };
+
+        bucket_details.push(BucketDetail {
+            name: bucket_name,
+            path,
+            remote_url,
+            is_git,
+            manifest_count,
+            updated_at,
+        });
     }
 
     bucket_names.sort_by_key(|b| b.to_ascii_lowercase());
+    bucket_details.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
 
     let mut entries: Vec<CachedBucketEntry> = manifest_files
         .into_par_iter()
@@ -197,7 +451,7 @@ pub fn scan_buckets(scoop_root: &Path) -> (Vec<String>, Vec<CachedBucketEntry>) 
             .then_with(|| a.bucket.cmp(&b.bucket))
     });
 
-    (bucket_names, entries)
+    (bucket_names, bucket_details, entries)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -637,15 +891,20 @@ pub fn scan_installed(scoop_root: &Path, bucket_index: &[CachedBucketEntry]) -> 
 }
 
 pub fn load_snapshot(scoop_root: &Path) -> ScoopSnapshot {
-    let (buckets, bucket_entries) = scan_buckets(scoop_root);
+    let (buckets, bucket_details, bucket_entries) = scan_buckets(scoop_root);
     let installed = scan_installed(scoop_root, &bucket_entries);
     let last_update = read_last_update();
+    let cache_stats = scan_cache(scoop_root);
+    let old_versions = scan_old_versions(scoop_root, &installed);
     ScoopSnapshot {
         scoop_root: scoop_root.to_path_buf(),
         last_update,
         buckets,
+        bucket_details,
         installed,
         bucket_entries,
+        cache_stats,
+        old_versions,
     }
 }
 
@@ -819,5 +1078,18 @@ mod tests {
         if let Some(uv_inst) = snap.installed.iter().find(|a| a.name == "uv") {
             assert!(uv_inst.launch_exe.is_none());
         }
+        assert!(
+            snap.bucket_details.iter().any(|b| b.name == "main" && b.is_git && b.manifest_count > 500),
+            "Expected main bucket detail with manifests"
+        );
+    }
+
+    #[test]
+    fn format_bytes_scales_human_readable_units() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1536), "1.5 KB");
+        assert_eq!(format_bytes(12 * 1024 * 1024), "12.0 MB");
+        assert_eq!(format_bytes(2 * 1024 * 1024 * 1024), "2.00 GB");
     }
 }

@@ -28,6 +28,21 @@ pub fn validate_token(token: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
 }
 
+pub fn validate_bucket_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let valid_scheme = trimmed.starts_with("https://")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("git@")
+        || trimmed.starts_with("ssh://");
+    valid_scheme
+        && !trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '`' | '$' | '"' | '\'' | '<' | '>'))
+}
+
 pub fn strip_ansi(input: &str) -> String {
     let effective = match input.rsplit('\r').next() {
         Some(tail) if !tail.is_empty() => tail,
@@ -1252,15 +1267,18 @@ pub fn launch_executable(exe_path: &std::path::Path, raw_args: Option<&str>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scoop::models::InstalledApp;
+    use crate::scoop::models::{CacheStats, InstalledApp};
 
     fn mock_snapshot(installed: Vec<InstalledApp>) -> ScoopSnapshot {
         ScoopSnapshot {
             scoop_root: PathBuf::from(r"D:\scoop"),
             last_update: None,
             buckets: vec!["main".into(), "arke".into()],
+            bucket_details: Vec::new(),
             installed,
             bucket_entries: Vec::new(),
+            cache_stats: CacheStats::default(),
+            old_versions: Vec::new(),
         }
     }
 

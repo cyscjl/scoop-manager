@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 use cpui::{App, IconName, Key, Place, Side, Style, Ui, Window};
 
 use crate::scoop::models::{
-    BucketApp, CachedBucketEntry, InstalledApp, LogLine, TaskExpectation, TaskRequest,
-    WorkerMessage,
+    BucketApp, BucketDetail, CacheStats, CachedBucketEntry, InstalledApp, LogLine, OldVersionEntry,
+    TaskExpectation, TaskRequest, WorkerMessage,
 };
 use crate::scoop::release_parser::{
     generate_manifest_json, looks_like_release_url, sanitize_app_name,
@@ -14,9 +14,11 @@ use crate::scoop::release_parser::{
 };
 use crate::scoop::runner::{
     launch_executable, open_directory, open_url, spawn_check_app_update, spawn_parse_release,
-    spawn_scan, spawn_scoop_task, spawn_stage_app_update, validate_token,
+    spawn_scan, spawn_scoop_task, spawn_stage_app_update, validate_bucket_url, validate_token,
 };
-use crate::scoop::scanner::{resolve_scoop_root, search_bucket_entries};
+use crate::scoop::scanner::{
+    format_bytes, resolve_scoop_root, search_bucket_entries, KNOWN_BUCKETS,
+};
 use crate::settings::{
     detect_windows_system_proxy, is_startup_enabled, load_scoop_cli_config, save_app_settings,
     save_scoop_cli_config, scoop_config_path, set_startup_enabled, settings_dir,
@@ -54,6 +56,8 @@ pub enum NavPage {
     Updates,
     Discover,
     GitInstall,
+    Buckets,
+    Cleanup,
     Tasks,
 }
 
@@ -66,6 +70,17 @@ enum UiAction {
     Update(String),
     UpdateAll(Vec<String>),
     RefreshBuckets,
+    AddBucket {
+        name: String,
+        url: Option<String>,
+    },
+    RemoveBucket(String),
+    CleanCacheAll,
+    CleanupOldVersions(Option<String>),
+    SwitchVersion {
+        name: String,
+        version: String,
+    },
     Uninstall {
         name: String,
         purge: bool,
@@ -112,9 +127,15 @@ pub struct ScoopApp {
     scoop_root: PathBuf,
     last_update: Option<String>,
     buckets: Vec<String>,
+    bucket_details: Vec<BucketDetail>,
     installed: Vec<InstalledApp>,
     bucket_entries: Vec<CachedBucketEntry>,
+    cache_stats: CacheStats,
+    old_versions: Vec<OldVersionEntry>,
     scanning: bool,
+
+    custom_bucket_name: String,
+    custom_bucket_url: String,
 
     sidebar_query: String,
     installed_bucket: String,
@@ -218,9 +239,14 @@ impl ScoopApp {
             scoop_root,
             last_update: None,
             buckets: Vec::new(),
+            bucket_details: Vec::new(),
             installed: Vec::new(),
             bucket_entries: Vec::new(),
+            cache_stats: CacheStats::default(),
+            old_versions: Vec::new(),
             scanning: false,
+            custom_bucket_name: String::new(),
+            custom_bucket_url: String::new(),
             sidebar_query: String::new(),
             installed_bucket: String::from("all"),
             installed_sort: 0,
@@ -463,8 +489,11 @@ impl ScoopApp {
                     self.scoop_root = snap.scoop_root;
                     self.last_update = snap.last_update;
                     self.buckets = snap.buckets;
+                    self.bucket_details = snap.bucket_details;
                     self.installed = snap.installed;
                     self.bucket_entries = snap.bucket_entries;
+                    self.cache_stats = snap.cache_stats;
+                    self.old_versions = snap.old_versions;
                     self.scanning = false;
                     self.search_dirty = true;
 
@@ -854,6 +883,116 @@ impl ScoopApp {
                     kill_apps_first: Vec::new(),
                     auto_shim_after_install: false,
                     sync_local_checkver: self.settings.sync_local_on_refresh,
+                    cleanup_after_update: Vec::new(),
+                    quiet: false,
+                };
+                spawn_scoop_task(self.scoop_root.clone(), req, self.tx.clone(), ui.waker());
+            }
+            UiAction::AddBucket { name, url } => {
+                if self.task_running {
+                    return;
+                }
+                let clean_name = name.trim().to_owned();
+                if !validate_token(&clean_name) || clean_name.contains('/') {
+                    ui.toast("软件源名称格式无效")
+                        .description("请仅使用字母、数字、连字符或下划线")
+                        .danger();
+                    return;
+                }
+                let mut args = vec!["bucket".into(), "add".into(), clean_name.clone()];
+                if let Some(raw_url) = url {
+                    let trimmed_url = raw_url.trim();
+                    if !trimmed_url.is_empty() {
+                        if !validate_bucket_url(trimmed_url) {
+                            ui.toast("软件源仓库链接无效")
+                                .description("请输入合法的 https:// 或 git@ 仓库地址")
+                                .danger();
+                            return;
+                        }
+                        args.push(trimmed_url.to_owned());
+                    }
+                }
+                let req = TaskRequest {
+                    title: format!("添加软件源 {clean_name}"),
+                    scoop_args: args,
+                    expectation: TaskExpectation::None,
+                    kill_apps_first: Vec::new(),
+                    auto_shim_after_install: false,
+                    sync_local_checkver: false,
+                    cleanup_after_update: Vec::new(),
+                    quiet: false,
+                };
+                spawn_scoop_task(self.scoop_root.clone(), req, self.tx.clone(), ui.waker());
+            }
+            UiAction::RemoveBucket(name) => {
+                if self.task_running || !validate_token(&name) || name.eq_ignore_ascii_case("main")
+                {
+                    return;
+                }
+                let req = TaskRequest {
+                    title: format!("移除软件源 {name}"),
+                    scoop_args: vec!["bucket".into(), "rm".into(), name],
+                    expectation: TaskExpectation::None,
+                    kill_apps_first: Vec::new(),
+                    auto_shim_after_install: false,
+                    sync_local_checkver: false,
+                    cleanup_after_update: Vec::new(),
+                    quiet: false,
+                };
+                spawn_scoop_task(self.scoop_root.clone(), req, self.tx.clone(), ui.waker());
+            }
+            UiAction::CleanCacheAll => {
+                if self.task_running {
+                    return;
+                }
+                let req = TaskRequest {
+                    title: "清空 Scoop 下载缓存".into(),
+                    scoop_args: vec!["cache".into(), "rm".into(), "*".into()],
+                    expectation: TaskExpectation::None,
+                    kill_apps_first: Vec::new(),
+                    auto_shim_after_install: false,
+                    sync_local_checkver: false,
+                    cleanup_after_update: Vec::new(),
+                    quiet: false,
+                };
+                spawn_scoop_task(self.scoop_root.clone(), req, self.tx.clone(), ui.waker());
+            }
+            UiAction::CleanupOldVersions(target) => {
+                if self.task_running {
+                    return;
+                }
+                let (title, arg) = match target {
+                    Some(name) => {
+                        if !validate_token(&name) {
+                            return;
+                        }
+                        (format!("清理 {name} 旧版本"), name)
+                    }
+                    None => (String::from("清理全部软件旧版本"), String::from("*")),
+                };
+                let req = TaskRequest {
+                    title,
+                    scoop_args: vec!["cleanup".into(), arg],
+                    expectation: TaskExpectation::None,
+                    kill_apps_first: Vec::new(),
+                    auto_shim_after_install: false,
+                    sync_local_checkver: false,
+                    cleanup_after_update: Vec::new(),
+                    quiet: false,
+                };
+                spawn_scoop_task(self.scoop_root.clone(), req, self.tx.clone(), ui.waker());
+            }
+            UiAction::SwitchVersion { name, version } => {
+                if self.task_running || !validate_token(&name) || !validate_token(&version) {
+                    return;
+                }
+                let req = TaskRequest {
+                    title: format!("切换 {name} 至 v{version}"),
+                    scoop_args: vec!["reset".into(), format!("{name}@{version}")],
+                    expectation: TaskExpectation::None,
+                    kill_apps_first: Vec::new(),
+                    auto_shim_after_install: false,
+                    sync_local_checkver: false,
                     cleanup_after_update: Vec::new(),
                     quiet: false,
                 };
@@ -1694,6 +1833,308 @@ impl ScoopApp {
         pending
     }
 
+    fn render_buckets_page(&mut self, ui: &mut Ui<'_>) -> Option<UiAction> {
+        let mut pending: Option<UiAction> = None;
+        let busy = self.task_running;
+        let details = self.bucket_details.clone();
+        let existing_names: Vec<String> = details
+            .iter()
+            .map(|b| b.name.to_ascii_lowercase())
+            .collect();
+
+        ui.scroll().fill().px(24).py(16).gap(10).children(|ui| {
+            section_header(ui, &format!("已添加的软件源（{}）", details.len()));
+            card_group(ui, |ui| {
+                if details.is_empty() {
+                    ui.row().w_fill().px(16).py(16).children(|ui| {
+                        ui.text("暂未扫描到软件源目录").muted();
+                    });
+                } else {
+                    for (idx, bucket) in details.iter().enumerate() {
+                        if idx > 0 {
+                            row_divider(ui);
+                        }
+                        ui.key(&bucket.name, |ui| {
+                            ui.row().w_fill().px(16).py(13).gap(16).children(|ui| {
+                                ui.column().w_fill().gap(4).children(|ui| {
+                                    ui.row().gap(8).children(|ui| {
+                                        ui.text(&bucket.name).font_medium();
+                                        if bucket.is_git {
+                                            ui.badge("Git");
+                                        } else {
+                                            ui.badge("本地").primary();
+                                        }
+                                        ui.badge(format_args!("{} 个软件", bucket.manifest_count));
+                                        if let Some(ref updated) = bucket.updated_at {
+                                            ui.text(format_args!("更新于 {updated}"))
+                                                .text_sm()
+                                                .muted();
+                                        }
+                                    });
+                                    let sub = bucket
+                                        .remote_url
+                                        .clone()
+                                        .unwrap_or_else(|| bucket.path.display().to_string());
+                                    ui.text(&sub).text_sm().muted().truncate();
+                                });
+
+                                ui.row().gap(6).children(|ui| {
+                                    if let Some(ref url) = bucket.remote_url {
+                                        if (url.starts_with("https://")
+                                            || url.starts_with("http://"))
+                                            && ui
+                                                .button("仓库")
+                                                .icon(IconName::ExternalLink)
+                                                .ghost()
+                                                .small()
+                                                .clicked()
+                                        {
+                                            pending = Some(UiAction::OpenUrl(url.clone()));
+                                        }
+                                    }
+                                    if ui
+                                        .button("目录")
+                                        .icon(IconName::FolderOpen)
+                                        .ghost()
+                                        .small()
+                                        .clicked()
+                                    {
+                                        pending = Some(UiAction::OpenDir(bucket.path.clone()));
+                                    }
+                                    if bucket.is_git && !bucket.name.eq_ignore_ascii_case("main") {
+                                        if ui
+                                            .button("移除")
+                                            .icon(IconName::Trash)
+                                            .outline()
+                                            .small()
+                                            .disabled(busy)
+                                            .clicked()
+                                        {
+                                            pending =
+                                                Some(UiAction::RemoveBucket(bucket.name.clone()));
+                                        }
+                                    }
+                                });
+                            });
+                        });
+                    }
+                }
+            });
+
+            section_header(ui, "官方常用软件源（一键添加）");
+            card_group(ui, |ui| {
+                for (idx, kb) in KNOWN_BUCKETS.iter().enumerate() {
+                    if idx > 0 {
+                        row_divider(ui);
+                    }
+                    let added = existing_names.iter().any(|n| n == kb.name);
+                    ui.key(kb.name, |ui| {
+                        ui.row().w_fill().px(16).py(12).gap(16).children(|ui| {
+                            ui.column().w_fill().gap(3).children(|ui| {
+                                ui.row().gap(8).children(|ui| {
+                                    ui.text(kb.name).font_medium();
+                                    if added {
+                                        ui.badge("已添加").success().icon(IconName::Check);
+                                    }
+                                });
+                                ui.text(kb.description).text_sm().muted().truncate();
+                            });
+
+                            if !added
+                                && ui
+                                    .button("添加")
+                                    .icon(IconName::Plus)
+                                    .primary()
+                                    .small()
+                                    .disabled(busy)
+                                    .clicked()
+                            {
+                                pending = Some(UiAction::AddBucket {
+                                    name: kb.name.to_owned(),
+                                    url: None,
+                                });
+                            }
+                        });
+                    });
+                }
+            });
+
+            section_header(ui, "添加自定义 Git 软件源");
+            card_group(ui, |ui| {
+                ui.column().w_fill().p(16).gap(10).children(|ui| {
+                    ui.text("输入源名称和 Git 仓库地址，相当于执行 scoop bucket add <名称> <仓库地址>。")
+                        .text_sm()
+                        .muted();
+                    ui.row().w_fill().gap(8).children(|ui| {
+                        ui.text_input(&mut self.custom_bucket_name)
+                            .placeholder("源名称（如 my-bucket）")
+                            .w(190);
+                        ui.text_input(&mut self.custom_bucket_url)
+                            .placeholder("https://github.com/user/scoop-bucket")
+                            .w_fill();
+                        let can_add = !busy
+                            && !self.custom_bucket_name.trim().is_empty()
+                            && !self.custom_bucket_url.trim().is_empty();
+                        if ui
+                            .button("添加软件源")
+                            .icon(IconName::Plus)
+                            .primary()
+                            .disabled(!can_add)
+                            .clicked()
+                        {
+                            let name = self.custom_bucket_name.trim().to_owned();
+                            let url = self.custom_bucket_url.trim().to_owned();
+                            self.custom_bucket_name.clear();
+                            self.custom_bucket_url.clear();
+                            pending = Some(UiAction::AddBucket {
+                                name,
+                                url: Some(url),
+                            });
+                        }
+                    });
+                });
+            });
+        });
+
+        pending
+    }
+
+    fn render_cleanup_page(&mut self, ui: &mut Ui<'_>) -> Option<UiAction> {
+        let mut pending: Option<UiAction> = None;
+        let busy = self.task_running;
+        let cache = self.cache_stats.clone();
+        let old_versions = self.old_versions.clone();
+        let old_total_bytes: u64 = old_versions.iter().map(|e| e.total_bytes).sum();
+        let old_ver_count: usize = old_versions.iter().map(|e| e.versions.len()).sum();
+        let cache_dir = self.scoop_root.join("cache");
+
+        ui.scroll().fill().px(24).py(16).gap(10).children(|ui| {
+            section_header(ui, "空间占用概览");
+            card_group(ui, |ui| {
+                ui.row().w_fill().px(16).py(14).gap(16).children(|ui| {
+                    ui.column().w_fill().gap(3).children(|ui| {
+                        ui.row().gap(8).children(|ui| {
+                            ui.text("下载缓存（cache）").font_medium();
+                            ui.badge(format_bytes(cache.total_bytes));
+                            ui.badge(format_args!("{} 个文件", cache.file_count));
+                        });
+                        ui.text("Scoop 安装/更新软件时保留的原始安装包缓存，清空后不影响已装软件。")
+                            .text_sm()
+                            .muted();
+                    });
+                    ui.row().gap(6).children(|ui| {
+                        if ui
+                            .button("打开目录")
+                            .icon(IconName::FolderOpen)
+                            .ghost()
+                            .small()
+                            .clicked()
+                        {
+                            pending = Some(UiAction::OpenDir(cache_dir.clone()));
+                        }
+                        if ui
+                            .button("清空缓存")
+                            .icon(IconName::Trash)
+                            .outline()
+                            .small()
+                            .disabled(busy || cache.file_count == 0)
+                            .clicked()
+                        {
+                            pending = Some(UiAction::CleanCacheAll);
+                        }
+                    });
+                });
+                row_divider(ui);
+                ui.row().w_fill().px(16).py(14).gap(16).children(|ui| {
+                    ui.column().w_fill().gap(3).children(|ui| {
+                        ui.row().gap(8).children(|ui| {
+                            ui.text("残留旧版本").font_medium();
+                            ui.badge(format_bytes(old_total_bytes));
+                            ui.badge(format_args!(
+                                "{} 个软件 / {} 个旧版",
+                                old_versions.len(),
+                                old_ver_count
+                            ));
+                        });
+                        ui.text("更新后保留在本地的历史版本目录，可用于详情页一键回滚，或直接一键清理释放磁盘。")
+                            .text_sm()
+                            .muted();
+                    });
+                    if ui
+                        .button("一键清理全部")
+                        .icon(IconName::Trash)
+                        .primary()
+                        .small()
+                        .disabled(busy || old_versions.is_empty())
+                        .clicked()
+                    {
+                        pending = Some(UiAction::CleanupOldVersions(None));
+                    }
+                });
+            });
+
+            section_header(ui, &format!("残留旧版本明细（{}）", old_versions.len()));
+            if old_versions.is_empty() {
+                ui.empty("没有残留旧版本")
+                    .icon(IconName::Check)
+                    .description("所有已安装软件均仅保留当前版本，磁盘很干净。");
+            } else {
+                card_group(ui, |ui| {
+                    for (idx, item) in old_versions.iter().enumerate() {
+                        if idx > 0 {
+                            row_divider(ui);
+                        }
+                        ui.key(&item.app_name, |ui| {
+                            ui.row().w_fill().px(16).py(13).gap(16).children(|ui| {
+                                ui.column().w_fill().gap(4).children(|ui| {
+                                    ui.row().gap(8).children(|ui| {
+                                        ui.text(&item.app_name).font_medium();
+                                        ui.badge(format_bytes(item.total_bytes)).warning();
+                                        ui.badge(format_args!(
+                                            "{} 个旧版本",
+                                            item.versions.len()
+                                        ));
+                                    });
+                                    ui.text(format_args!("旧版本：{}", item.versions.join(", ")))
+                                        .mono()
+                                        .text_sm()
+                                        .muted()
+                                        .truncate();
+                                });
+                                ui.row().gap(6).children(|ui| {
+                                    if let Some(inst) = self
+                                        .installed
+                                        .iter()
+                                        .find(|a| a.name.eq_ignore_ascii_case(&item.app_name))
+                                        .cloned()
+                                    {
+                                        if ui.button("详情").ghost().small().clicked() {
+                                            pending = Some(UiAction::OpenDetail(inst));
+                                        }
+                                    }
+                                    if ui
+                                        .button("清理旧版")
+                                        .icon(IconName::Trash)
+                                        .outline()
+                                        .small()
+                                        .disabled(busy)
+                                        .clicked()
+                                    {
+                                        pending = Some(UiAction::CleanupOldVersions(Some(
+                                            item.app_name.clone(),
+                                        )));
+                                    }
+                                });
+                            });
+                        });
+                    }
+                });
+            }
+        });
+
+        pending
+    }
+
     fn render_tasks_page(&mut self, ui: &mut Ui<'_>) {
         let t = ui.theme();
         let title = self
@@ -1852,10 +2293,44 @@ impl ScoopApp {
                             });
                             if !app.other_versions.is_empty() {
                                 row_divider(ui);
-                                ui.row().w_fill().px(14).py(12).gap(12).children(|ui| {
-                                    ui.text("保留旧版本").muted();
-                                    ui.spacer();
-                                    ui.text(app.other_versions.join(", ")).mono().text_sm();
+                                ui.column().w_fill().px(14).py(12).gap(8).children(|ui| {
+                                    ui.row().w_fill().children(|ui| {
+                                        ui.text("保留旧版本（可回滚）").muted();
+                                        ui.spacer();
+                                        if ui
+                                            .button("清理旧版")
+                                            .icon(IconName::Trash)
+                                            .ghost()
+                                            .small()
+                                            .disabled(busy)
+                                            .clicked()
+                                        {
+                                            ui.close_dialog("app_detail");
+                                            pending = Some(UiAction::CleanupOldVersions(Some(
+                                                app.name.clone(),
+                                            )));
+                                        }
+                                    });
+                                    for ver in &app.other_versions {
+                                        ui.row().w_fill().gap(8).children(|ui| {
+                                            ui.text(ver).mono().text_sm();
+                                            ui.spacer();
+                                            if ui
+                                                .button("切换至此版本")
+                                                .icon(IconName::RotateCcw)
+                                                .outline()
+                                                .small()
+                                                .disabled(busy)
+                                                .clicked()
+                                            {
+                                                ui.close_dialog("app_detail");
+                                                pending = Some(UiAction::SwitchVersion {
+                                                    name: app.name.clone(),
+                                                    version: ver.clone(),
+                                                });
+                                            }
+                                        });
+                                    }
                                 });
                             }
                         });
@@ -3070,6 +3545,22 @@ impl App for ScoopApp {
                         ui.sidebar_item(&mut self.page, NavPage::GitInstall, "链接安装")
                             .icon(IconName::Link);
 
+                        ui.sidebar_label("维护");
+                        ui.sidebar_item(&mut self.page, NavPage::Buckets, "软件源")
+                            .icon(IconName::Database)
+                            .badge(bucket_count);
+
+                        let reclaimable_count =
+                            self.cache_stats.file_count + self.old_versions.len();
+                        if reclaimable_count > 0 {
+                            ui.sidebar_item(&mut self.page, NavPage::Cleanup, "空间清理")
+                                .icon(IconName::HardDrive)
+                                .badge(reclaimable_count);
+                        } else {
+                            ui.sidebar_item(&mut self.page, NavPage::Cleanup, "空间清理")
+                                .icon(IconName::HardDrive);
+                        }
+
                         ui.sidebar_label("活动");
                         if self.task_running {
                             ui.sidebar_item(&mut self.page, NavPage::Tasks, "任务输出")
@@ -3126,6 +3617,8 @@ impl App for ScoopApp {
                         NavPage::Updates => "可更新",
                         NavPage::Discover => "搜索安装",
                         NavPage::GitInstall => "链接安装",
+                        NavPage::Buckets => "软件源",
+                        NavPage::Cleanup => "空间清理",
                         NavPage::Tasks => "任务输出",
                     };
                     let bucket_opts = self.bucket_select_options();
@@ -3247,6 +3740,8 @@ impl App for ScoopApp {
                         NavPage::GitInstall => {
                             self.render_git_install_page(ui, &mut git_input_resp)
                         }
+                        NavPage::Buckets => self.render_buckets_page(ui),
+                        NavPage::Cleanup => self.render_cleanup_page(ui),
                         NavPage::Tasks => {
                             self.render_tasks_page(ui);
                             None
@@ -3317,6 +3812,8 @@ mod tests {
             NavPage::Updates,
             NavPage::Discover,
             NavPage::GitInstall,
+            NavPage::Buckets,
+            NavPage::Cleanup,
             NavPage::Tasks,
         ] {
             app.set_page(page);
