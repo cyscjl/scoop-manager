@@ -1,10 +1,13 @@
+use std::fs;
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use cpui::Waker;
+use serde_json::{Map, Value};
 
 use super::models::{LogLine, ScoopSnapshot, TaskExpectation, TaskRequest, WorkerMessage};
 use super::release_parser::{enrich_installed_manifest_bins, fetch_and_parse_release};
@@ -257,6 +260,592 @@ fn find_powershell() -> &'static str {
     "powershell.exe"
 }
 
+fn find_git(scoop_root: &Path) -> Option<PathBuf> {
+    let shim_git = scoop_root.join("shims").join("git.exe");
+    if shim_git.is_file() {
+        return Some(shim_git);
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("git.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn scoop_config_json_path() -> Option<PathBuf> {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .filter(|v| !v.is_empty())?;
+    Some(PathBuf::from(home).join(".config").join("scoop").join("config.json"))
+}
+
+#[derive(Debug, Default)]
+struct FastSyncConfig {
+    use_sqlite_cache: bool,
+    proxy: Option<String>,
+    autostash_on_conflict: bool,
+}
+
+fn normalize_scoop_proxy_for_git(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("default")
+    {
+        return None;
+    }
+    let adjusted = if let Some(rest) = trimmed.strip_prefix("currentuser@") {
+        format!(":@{rest}")
+    } else {
+        trimmed.to_owned()
+    };
+    if adjusted.starts_with("http://")
+        || adjusted.starts_with("https://")
+        || adjusted.starts_with("socks5://")
+        || adjusted.starts_with("socks5h://")
+    {
+        Some(adjusted)
+    } else {
+        Some(format!("http://{adjusted}"))
+    }
+}
+
+fn read_fast_sync_config() -> FastSyncConfig {
+    let Some(path) = scoop_config_json_path() else {
+        return FastSyncConfig::default();
+    };
+    let Ok(raw) = fs::read_to_string(path) else {
+        return FastSyncConfig::default();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return FastSyncConfig::default();
+    };
+    let use_sqlite_cache = val
+        .get("use_sqlite_cache")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let autostash_on_conflict = val
+        .get("autostash_on_conflict")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let proxy = val
+        .get("proxy")
+        .and_then(|v| v.as_str())
+        .and_then(normalize_scoop_proxy_for_git);
+
+    FastSyncConfig {
+        use_sqlite_cache,
+        proxy,
+        autostash_on_conflict,
+    }
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+#[cfg(windows)]
+pub fn format_local_iso_timestamp() -> String {
+    #[repr(C)]
+    #[derive(Default)]
+    struct SystemTimeWin {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+
+    extern "system" {
+        fn GetLocalTime(lp_system_time: *mut SystemTimeWin);
+        fn GetSystemTime(lp_system_time: *mut SystemTimeWin);
+    }
+
+    let mut local = SystemTimeWin::default();
+    let mut utc = SystemTimeWin::default();
+    unsafe {
+        GetLocalTime(&mut local);
+        GetSystemTime(&mut utc);
+    }
+
+    let local_secs = (days_from_civil(local.year as i64, local.month as i64, local.day as i64)
+        * 86400)
+        + (local.hour as i64) * 3600
+        + (local.minute as i64) * 60
+        + (local.second as i64);
+    let utc_secs = (days_from_civil(utc.year as i64, utc.month as i64, utc.day as i64) * 86400)
+        + (utc.hour as i64) * 3600
+        + (utc.minute as i64) * 60
+        + (utc.second as i64);
+    let diff_secs = local_secs - utc_secs;
+    let offset_mins = (diff_secs + if diff_secs >= 0 { 30 } else { -30 }) / 60;
+    let sign = if offset_mins >= 0 { '+' } else { '-' };
+    let abs_mins = offset_mins.abs();
+    let off_h = abs_mins / 60;
+    let off_m = abs_mins % 60;
+
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}0000{}{:02}:{:02}",
+        local.year,
+        local.month,
+        local.day,
+        local.hour,
+        local.minute,
+        local.second,
+        local.milliseconds,
+        sign,
+        off_h,
+        off_m
+    )
+}
+
+#[cfg(not(windows))]
+pub fn format_local_iso_timestamp() -> String {
+    String::from("1970-01-01T00:00:00.0000000+00:00")
+}
+
+fn write_scoop_last_update() {
+    let Some(path) = scoop_config_json_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut obj: Map<String, Value> = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    obj.insert("last_update".into(), Value::String(format_local_iso_timestamp()));
+    if let Ok(json) = serde_json::to_string_pretty(&Value::Object(obj)) {
+        let _ = fs::write(path, json);
+    }
+}
+
+fn should_retry_without_ipv4(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("could not resolve host")
+        || lower.contains("failed to connect")
+        || lower.contains("couldn't connect")
+        || lower.contains("network is unreachable")
+        || lower.contains("unable to access")
+        || lower.contains("ipv4")
+}
+
+fn run_git_capture(
+    git: &Path,
+    repo_dir: &Path,
+    args: &[&str],
+    proxy: Option<&str>,
+) -> std::io::Result<std::process::Output> {
+    let mut cmd = Command::new(git);
+    cmd.arg("-C").arg(repo_dir).args(args);
+    if let Some(p) = proxy {
+        cmd.env("HTTP_PROXY", p).env("HTTPS_PROXY", p);
+    }
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.output()
+}
+
+fn git_head_hash(git: &Path, repo_dir: &Path) -> Option<String> {
+    let out = run_git_capture(git, repo_dir, &["rev-parse", "HEAD"], None).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let hash = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if hash.is_empty() {
+        None
+    } else {
+        Some(hash)
+    }
+}
+
+struct RepoSyncResult {
+    name: String,
+    success: bool,
+    error: Option<String>,
+}
+
+fn sync_single_git_repo(
+    git: &Path,
+    name: String,
+    repo_dir: PathBuf,
+    is_scoop_repo: bool,
+    proxy: Option<String>,
+    autostash_on_conflict: bool,
+    tx: &Sender<WorkerMessage>,
+    waker: &Waker,
+) -> RepoSyncResult {
+    let start = Instant::now();
+    let emit = |text: String, is_err: bool| {
+        let _ = tx.send(WorkerMessage::TaskOutput(LogLine { text, is_err }));
+        waker.wake();
+    };
+
+    if is_scoop_repo {
+        if let Ok(diff_out) = run_git_capture(git, &repo_dir, &["diff", "HEAD", "--name-only"], None)
+        {
+            if diff_out.status.success()
+                && !String::from_utf8_lossy(&diff_out.stdout).trim().is_empty()
+            {
+                if autostash_on_conflict {
+                    let _ = run_git_capture(
+                        git,
+                        &repo_dir,
+                        &["stash", "push", "-u", "-q", "-m", "scoop-manager autostash"],
+                        None,
+                    );
+                } else {
+                    emit(
+                        format!(
+                            "[{name}] 检测到未提交修改，已跳过更新 ({:.2}s)",
+                            start.elapsed().as_secs_f32()
+                        ),
+                        false,
+                    );
+                    return RepoSyncResult {
+                        name,
+                        success: true,
+                        error: None,
+                    };
+                }
+            }
+        }
+    }
+
+    let before_head = git_head_hash(git, &repo_dir);
+    let ipv4_args: &[&str] = if is_scoop_repo {
+        &["pull", "-4", "--tags", "--force", "-q"]
+    } else {
+        &["pull", "-4", "-q"]
+    };
+    let fallback_args: &[&str] = if is_scoop_repo {
+        &["pull", "--tags", "--force", "-q"]
+    } else {
+        &["pull", "-q"]
+    };
+
+    let mut out = match run_git_capture(git, &repo_dir, ipv4_args, proxy.as_deref()) {
+        Ok(o) => o,
+        Err(err) => {
+            let msg = format!("[{name}] 无法启动 git: {err}");
+            emit(msg.clone(), true);
+            return RepoSyncResult {
+                name,
+                success: false,
+                error: Some(msg),
+            };
+        }
+    };
+
+    if !out.status.success() {
+        let first_err = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+        if should_retry_without_ipv4(&first_err) {
+            if let Ok(retry_out) =
+                run_git_capture(git, &repo_dir, fallback_args, proxy.as_deref())
+            {
+                out = retry_out;
+            }
+        }
+    }
+
+    let elapsed = start.elapsed().as_secs_f32();
+    if !out.status.success() {
+        let stderr = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+        let detail = stderr
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("git pull 返回非零退出码")
+            .to_owned();
+        let msg = format!("[{name}] 同步失败 ({elapsed:.2}s): {detail}");
+        emit(msg.clone(), true);
+        return RepoSyncResult {
+            name,
+            success: false,
+            error: Some(msg),
+        };
+    }
+
+    let after_head = git_head_hash(git, &repo_dir);
+    let summary = match (before_head, after_head) {
+        (Some(ref b), Some(ref a)) if b != a => {
+            let range = format!("{b}..{a}");
+            let count = run_git_capture(git, &repo_dir, &["rev-list", "--count", &range], None)
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .trim()
+                        .parse::<usize>()
+                        .ok()
+                });
+            match count {
+                Some(n) if n > 0 => format!("[{name}] 已更新 {n} 条提交 ({elapsed:.2}s)"),
+                _ => format!("[{name}] 已更新 ({elapsed:.2}s)"),
+            }
+        }
+        _ => format!("[{name}] 已是最新 ({elapsed:.2}s)"),
+    };
+    emit(summary, false);
+    RepoSyncResult {
+        name,
+        success: true,
+        error: None,
+    }
+}
+
+fn run_local_checkver(scoop_root: &Path) -> (bool, Vec<(String, bool)>, Duration) {
+    let start = Instant::now();
+    let script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+                  $OutputEncoding = [System.Text.Encoding]::UTF8; \
+                  $cv = Join-Path $env:SCOOP 'apps\\scoop\\current\\bin\\checkver.ps1'; \
+                  $lb = Join-Path $env:SCOOP 'buckets\\local\\bucket'; \
+                  if ((Test-Path $cv) -and (Test-Path $lb)) { & $cv -Dir $lb -Update }";
+
+    let mut cmd = Command::new(find_powershell());
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        script,
+    ])
+    .env("SCOOP", scoop_root);
+
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    if let Some(existing_path) = std::env::var_os("PATH") {
+        let shims = scoop_root.join("shims");
+        let mut paths = vec![shims];
+        paths.extend(std::env::split_paths(&existing_path));
+        if let Ok(joined) = std::env::join_paths(paths) {
+            cmd.env("PATH", joined);
+        }
+    }
+
+    match cmd.output() {
+        Ok(out) => {
+            let mut lines = Vec::new();
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let clean = strip_ansi(line);
+                if !clean.is_empty() {
+                    let is_err = is_error_output_line(&clean);
+                    lines.push((clean, is_err));
+                }
+            }
+            for line in String::from_utf8_lossy(&out.stderr).lines() {
+                let clean = strip_ansi(line);
+                if !clean.is_empty() {
+                    lines.push((clean, true));
+                }
+            }
+            (out.status.success(), lines, start.elapsed())
+        }
+        Err(err) => (
+            false,
+            vec![(format!("无法启动 checkver.ps1: {err}"), true)],
+            start.elapsed(),
+        ),
+    }
+}
+
+fn run_fast_parallel_sync(
+    scoop_root: &Path,
+    request: TaskRequest,
+    git_path: PathBuf,
+    cfg: FastSyncConfig,
+    tx: Sender<WorkerMessage>,
+    waker: Waker,
+) {
+    let total_start = Instant::now();
+    let title = request.title.clone();
+    let quiet = request.quiet;
+    let sync_local_checkver = request.sync_local_checkver;
+
+    let _ = tx.send(WorkerMessage::TaskStarted {
+        title: title.clone(),
+        quiet,
+    });
+
+    let mut git_targets: Vec<(String, PathBuf, bool)> = Vec::new();
+    let scoop_repo = scoop_root.join("apps").join("scoop").join("current");
+    if scoop_repo.join(".git").exists() {
+        git_targets.push((String::from("scoop"), scoop_repo, true));
+    }
+
+    let mut has_local_bucket = false;
+    let buckets_dir = scoop_root.join("buckets");
+    if let Ok(entries) = fs::read_dir(&buckets_dir) {
+        let mut bucket_repos = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            if path.join(".git").exists() {
+                bucket_repos.push((name, path));
+            } else if name.eq_ignore_ascii_case("local") {
+                has_local_bucket = true;
+            }
+        }
+        bucket_repos.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+        for (name, path) in bucket_repos {
+            git_targets.push((name, path, false));
+        }
+    }
+
+    let bucket_count = git_targets.iter().filter(|(_, _, is_sc)| !*is_sc).count();
+    let checkver_script = scoop_root
+        .join("apps")
+        .join("scoop")
+        .join("current")
+        .join("bin")
+        .join("checkver.ps1");
+    let local_bucket_manifests = scoop_root.join("buckets").join("local").join("bucket");
+    let run_checkver =
+        sync_local_checkver && checkver_script.is_file() && local_bucket_manifests.is_dir();
+
+    let header = if run_checkver {
+        format!("> 并行同步 Scoop、{bucket_count} 个软件源与 local 源 (IPv4 优先)...")
+    } else {
+        format!("> 并行同步 Scoop 与 {bucket_count} 个软件源 (IPv4 优先)...")
+    };
+    let _ = tx.send(WorkerMessage::TaskOutput(LogLine {
+        text: header,
+        is_err: false,
+    }));
+    waker.wake();
+
+    let checkver_handle = if run_checkver {
+        let root_clone = scoop_root.to_path_buf();
+        Some(std::thread::spawn(move || run_local_checkver(&root_clone)))
+    } else {
+        None
+    };
+
+    let mut handles = Vec::with_capacity(git_targets.len());
+    for (name, path, is_scoop_repo) in git_targets {
+        let git_clone = git_path.clone();
+        let proxy_clone = cfg.proxy.clone();
+        let tx_clone = tx.clone();
+        let waker_clone = waker.clone();
+        let autostash = cfg.autostash_on_conflict;
+        handles.push(std::thread::spawn(move || {
+            sync_single_git_repo(
+                &git_clone,
+                name,
+                path,
+                is_scoop_repo,
+                proxy_clone,
+                autostash,
+                &tx_clone,
+                &waker_clone,
+            )
+        }));
+    }
+
+    let mut first_error: Option<String> = None;
+    let mut all_git_ok = true;
+    for handle in handles {
+        match handle.join() {
+            Ok(res) => {
+                if !res.success {
+                    all_git_ok = false;
+                    if first_error.is_none() {
+                        first_error = res
+                            .error
+                            .or_else(|| Some(format!("{} 软件源同步失败", res.name)));
+                    }
+                }
+            }
+            Err(_) => {
+                all_git_ok = false;
+                if first_error.is_none() {
+                    first_error = Some(String::from("软件源同步线程异常终止"));
+                }
+            }
+        }
+    }
+
+    if has_local_bucket && !sync_local_checkver {
+        let _ = tx.send(WorkerMessage::TaskOutput(LogLine {
+            text: String::from("local 为本地软件源，已跳过 Git 同步"),
+            is_err: false,
+        }));
+        waker.wake();
+    }
+
+    if let Some(cv_handle) = checkver_handle {
+        if let Ok((cv_ok, cv_lines, cv_elapsed)) = cv_handle.join() {
+            let _ = tx.send(WorkerMessage::TaskOutput(LogLine {
+                text: format!(
+                    "> local 软件源更新检查完成 (checkver, {:.2}s)",
+                    cv_elapsed.as_secs_f32()
+                ),
+                is_err: false,
+            }));
+            for (text, is_err) in cv_lines {
+                let _ = tx.send(WorkerMessage::TaskOutput(LogLine { text, is_err }));
+            }
+            if !cv_ok && first_error.is_none() {
+                first_error = Some(String::from("local 软件源 checkver 检查失败"));
+            }
+            waker.wake();
+        }
+    }
+
+    if all_git_ok {
+        write_scoop_last_update();
+    }
+
+    let total_secs = total_start.elapsed().as_secs_f32();
+    let _ = tx.send(WorkerMessage::TaskOutput(LogLine {
+        text: if all_git_ok {
+            format!("> 同步完成，总耗时 {total_secs:.2}s")
+        } else {
+            format!("> 同步结束（存在失败项），总耗时 {total_secs:.2}s")
+        },
+        is_err: !all_git_ok,
+    }));
+
+    let post_snapshot = load_snapshot(scoop_root);
+    let _ = tx.send(WorkerMessage::SnapshotReady(post_snapshot));
+    let _ = tx.send(WorkerMessage::TaskFinished {
+        title,
+        success: all_git_ok,
+        exit_code: Some(if all_git_ok { 0 } else { 1 }),
+        failure_reason: if all_git_ok { None } else { first_error },
+        blocked_by_running: Vec::new(),
+        failed_request: if all_git_ok { None } else { Some(request) },
+        quiet,
+        was_bucket_sync: true,
+    });
+    waker.wake();
+}
+
 pub fn spawn_scan(scoop_root: PathBuf, tx: Sender<WorkerMessage>, waker: Waker) {
     std::thread::spawn(move || {
         let snapshot = load_snapshot(&scoop_root);
@@ -330,6 +919,15 @@ pub fn spawn_scoop_task(
         let quiet = request.quiet;
         let was_bucket_sync = request.scoop_args.len() == 1
             && request.scoop_args[0].eq_ignore_ascii_case("update");
+        if was_bucket_sync && request.kill_apps_first.is_empty() {
+            let fast_cfg = read_fast_sync_config();
+            if !fast_cfg.use_sqlite_cache {
+                if let Some(git_path) = find_git(&scoop_root) {
+                    run_fast_parallel_sync(&scoop_root, request, git_path, fast_cfg, tx, waker);
+                    return;
+                }
+            }
+        }
         let sync_local_checkver = request.sync_local_checkver;
         let _ = tx.send(WorkerMessage::TaskStarted {
             title: title.clone(),
@@ -594,6 +1192,63 @@ pub fn open_url(url: &str) {
     let _ = cmd.spawn();
 }
 
+pub fn launch_executable(exe_path: &std::path::Path, raw_args: Option<&str>) -> Result<(), String> {
+    if !exe_path.is_file() {
+        return Err(format!("未找到可执行文件：{}", exe_path.display()));
+    }
+
+    #[cfg(windows)]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        fn to_wide(s: &OsStr) -> Vec<u16> {
+            s.encode_wide().chain(Some(0)).collect()
+        }
+
+        let verb = to_wide(OsStr::new("open"));
+        let file = to_wide(exe_path.as_os_str());
+        let params = raw_args
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| to_wide(OsStr::new(s)));
+        let work_dir = exe_path.parent().map(|p| to_wide(p.as_os_str()));
+
+        let res = unsafe {
+            ShellExecuteW(
+                null_mut(),
+                verb.as_ptr(),
+                file.as_ptr(),
+                params.as_ref().map_or(null(), |v| v.as_ptr()),
+                work_dir.as_ref().map_or(null(), |v| v.as_ptr()),
+                SW_SHOWNORMAL,
+            )
+        } as isize;
+
+        if res <= 32 {
+            return Err(format!("启动程序失败（Windows Shell 错误码 {res}）"));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        let mut cmd = Command::new(exe_path);
+        if let Some(args) = raw_args {
+            cmd.args(args.split_whitespace());
+        }
+        if let Some(dir) = exe_path.parent() {
+            cmd.current_dir(dir);
+        }
+        cmd.spawn()
+            .map(|_| ())
+            .map_err(|e| format!("启动程序失败：{e}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -621,6 +1276,8 @@ mod tests {
             license: None,
             held: false,
             install_path: PathBuf::from(r"D:\scoop\apps\arke\current"),
+            launch_exe: Some(PathBuf::from(r"D:\scoop\apps\arke\current\arke.exe")),
+            launch_args: None,
             other_versions: Vec::new(),
             notes: None,
         }
@@ -704,5 +1361,43 @@ mod tests {
                 .as_deref(),
             Some("'other' is not a git repository. Skipped.")
         );
+    }
+
+    #[test]
+    fn format_local_iso_timestamp_is_valid_iso8601() {
+        let ts = format_local_iso_timestamp();
+        assert!(ts.len() >= 29, "unexpected timestamp: {ts}");
+        assert_eq!(&ts[4..5], "-");
+        assert_eq!(&ts[7..8], "-");
+        assert_eq!(&ts[10..11], "T");
+        assert_eq!(&ts[13..14], ":");
+        assert_eq!(&ts[16..17], ":");
+        assert!(ts.contains('+') || ts.contains('-'));
+    }
+
+    #[test]
+    fn normalize_scoop_proxy_for_git_handles_common_formats() {
+        assert_eq!(normalize_scoop_proxy_for_git(""), None);
+        assert_eq!(normalize_scoop_proxy_for_git("none"), None);
+        assert_eq!(normalize_scoop_proxy_for_git("default"), None);
+        assert_eq!(
+            normalize_scoop_proxy_for_git("127.0.0.1:2080").as_deref(),
+            Some("http://127.0.0.1:2080")
+        );
+        assert_eq!(
+            normalize_scoop_proxy_for_git("socks5://127.0.0.1:2080").as_deref(),
+            Some("socks5://127.0.0.1:2080")
+        );
+        assert_eq!(
+            normalize_scoop_proxy_for_git("currentuser@proxy.corp:8080").as_deref(),
+            Some("http://:@proxy.corp:8080")
+        );
+    }
+
+    #[test]
+    fn retry_without_ipv4_matches_network_errors_only() {
+        assert!(should_retry_without_ipv4("fatal: unable to access 'https://...': Could not resolve host: github.com"));
+        assert!(should_retry_without_ipv4("fatal: Failed to connect to github.com port 443"));
+        assert!(!should_retry_without_ipv4("error: Your local changes to the following files would be overwritten by merge"));
     }
 }

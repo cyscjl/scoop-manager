@@ -5,8 +5,10 @@ use std::path::{Path, PathBuf};
 use rayon::prelude::*;
 
 use super::models::{
-    BucketApp, CachedBucketEntry, InstalledApp, RawInstallMeta, RawManifest, ScoopSnapshot,
+    BucketApp, CachedBucketEntry, InstalledApp, RawInstallMeta, RawInstalledManifest, RawManifest,
+    ScoopSnapshot,
 };
+use super::release_parser::is_gui_executable;
 
 const POPULAR_PACKAGES: &[&str] = &[
     "7zip",
@@ -271,6 +273,225 @@ fn read_first_existing_json<T: serde::de::DeserializeOwned>(dir: &Path, names: &
     None
 }
 
+fn resolve_exe_in_dir(active_dir: &Path, raw_rel: &str) -> Option<PathBuf> {
+    let trimmed = raw_rel.trim();
+    if trimmed.is_empty() || !trimmed.to_ascii_lowercase().ends_with(".exe") {
+        return None;
+    }
+    let normalized = trimmed.replace('/', "\\");
+    let candidate = active_dir.join(normalized);
+    if !candidate.is_file() {
+        return None;
+    }
+    let fname = candidate
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if fname.contains("uninstall") || fname.contains("unins000") {
+        return None;
+    }
+    Some(candidate)
+}
+
+fn extract_shortcut_candidates(val: &serde_json::Value) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    let Some(arr) = val.as_array() else {
+        return out;
+    };
+    if arr.first().is_some_and(|v| v.is_string()) {
+        if let Some(target) = arr.first().and_then(|v| v.as_str()) {
+            let args = arr
+                .get(2)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            out.push((target.to_owned(), args));
+        }
+        return out;
+    }
+    for entry in arr {
+        if let Some(tuple) = entry.as_array() {
+            if let Some(target) = tuple.first().and_then(|v| v.as_str()) {
+                let args = tuple
+                    .get(2)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                out.push((target.to_owned(), args));
+            }
+        }
+    }
+    out
+}
+
+fn extract_bin_candidates(val: &serde_json::Value) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    match val {
+        serde_json::Value::String(s) => out.push((s.clone(), None)),
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                match item {
+                    serde_json::Value::String(s) => out.push((s.clone(), None)),
+                    serde_json::Value::Array(tuple) => {
+                        if let Some(target) = tuple.first().and_then(|v| v.as_str()) {
+                            let args = tuple
+                                .get(2)
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned);
+                            out.push((target.to_owned(), args));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn arch_section<'a>(
+    manifest: &'a RawInstalledManifest,
+    preferred_arch: Option<&str>,
+) -> Option<&'a serde_json::Value> {
+    let arch_obj = manifest.architecture.as_ref()?.as_object()?;
+    if let Some(pref) = preferred_arch {
+        if let Some(sec) = arch_obj.get(pref) {
+            return Some(sec);
+        }
+    }
+    for key in ["64bit", "arm64", "32bit"] {
+        if let Some(sec) = arch_obj.get(key) {
+            return Some(sec);
+        }
+    }
+    None
+}
+
+fn collect_gui_exes(dir: &Path, depth: u8, out: &mut Vec<(PathBuf, u64, u8)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if path.is_file() {
+            let lower = fname.to_ascii_lowercase();
+            if lower.ends_with(".exe") {
+                let skip = [
+                    "uninstall",
+                    "unins000",
+                    "crashpad",
+                    "updater",
+                    "elevate",
+                    "conpty",
+                    "openconsole",
+                    "-init",
+                ]
+                .iter()
+                .any(|bad| lower.contains(bad));
+                if !skip && is_gui_executable(&path) {
+                    let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    out.push((path, size, depth));
+                }
+            }
+        } else if path.is_dir() && depth < 2 {
+            collect_gui_exes(&path, depth + 1, out);
+        }
+    }
+}
+
+fn resolve_launch_target(
+    active_dir: &Path,
+    app_name: &str,
+    manifest: &RawInstalledManifest,
+    preferred_arch: Option<&str>,
+) -> (Option<PathBuf>, Option<String>) {
+    let arch_sec = arch_section(manifest, preferred_arch);
+
+    // 1. Prefer manifest shortcuts (e.g. 7zFM.exe for 7zip, git-bash.exe for git)
+    let mut shortcut_items = Vec::new();
+    if let Some(ref sc) = manifest.shortcuts {
+        shortcut_items.extend(extract_shortcut_candidates(sc));
+    }
+    if let Some(sc) = arch_sec.and_then(|s| s.get("shortcuts")) {
+        shortcut_items.extend(extract_shortcut_candidates(sc));
+    }
+    for (rel, args) in shortcut_items {
+        if let Some(exe) = resolve_exe_in_dir(active_dir, &rel) {
+            return (Some(exe), args);
+        }
+    }
+
+    // 2. Next check manifest bin entries, accepting GUI executables
+    let mut bin_items = Vec::new();
+    if let Some(ref bin) = manifest.bin {
+        bin_items.extend(extract_bin_candidates(bin));
+    }
+    if let Some(bin) = arch_sec.and_then(|s| s.get("bin")) {
+        bin_items.extend(extract_bin_candidates(bin));
+    }
+    let resolved_bins: Vec<(PathBuf, Option<String>)> = bin_items
+        .into_iter()
+        .filter_map(|(rel, args)| resolve_exe_in_dir(active_dir, &rel).map(|p| (p, args)))
+        .collect();
+
+    if !resolved_bins.is_empty() {
+        let app_lower = app_name.to_ascii_lowercase();
+        if let Some((exe, args)) = resolved_bins.iter().find(|(p, _)| {
+            p.file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case(&app_lower))
+                && is_gui_executable(p)
+        }) {
+            return (Some(exe.clone()), args.clone());
+        }
+        if let Some((first_exe, first_args)) = resolved_bins.first() {
+            if is_gui_executable(first_exe) {
+                return (Some(first_exe.clone()), first_args.clone());
+            }
+        }
+        return (None, None);
+    }
+
+    // 3. Fallback: scan directory for GUI executables when neither shortcuts nor bin exist
+    let mut gui_exes = Vec::new();
+    collect_gui_exes(active_dir, 1, &mut gui_exes);
+    if gui_exes.is_empty() {
+        return (None, None);
+    }
+    let app_lower = app_name.to_ascii_lowercase();
+    gui_exes.sort_by(|a, b| {
+        let score = |item: &(PathBuf, u64, u8)| -> (u32, u64) {
+            let stem = item
+                .0
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let mut s = 0u32;
+            if stem == app_lower {
+                s += 100;
+            } else if stem.contains(&app_lower) {
+                s += 60;
+            }
+            if item.2 == 1 {
+                s += 20;
+            }
+            (s, item.1)
+        };
+        score(b).cmp(&score(a))
+    });
+    (gui_exes.into_iter().next().map(|(p, _, _)| p), None)
+}
+
 pub fn scan_installed(scoop_root: &Path, bucket_index: &[CachedBucketEntry]) -> Vec<InstalledApp> {
     let apps_dir = scoop_root.join("apps");
     let Ok(dir_entries) = fs::read_dir(&apps_dir) else {
@@ -328,12 +549,19 @@ pub fn scan_installed(scoop_root: &Path, bucket_index: &[CachedBucketEntry]) -> 
             app_dir.clone()
         };
 
-        let manifest: RawManifest =
+        let manifest: RawInstalledManifest =
             read_first_existing_json(&active_dir, &["scoop-manifest.json", "manifest.json"])
                 .unwrap_or_default();
         let install_meta: RawInstallMeta =
             read_first_existing_json(&active_dir, &["scoop-install.json", "install.json"])
                 .unwrap_or_default();
+
+        let (launch_exe, launch_args) = resolve_launch_target(
+            &active_dir,
+            &name,
+            &manifest,
+            install_meta.architecture.as_deref(),
+        );
 
         let version = manifest
             .version
@@ -397,6 +625,8 @@ pub fn scan_installed(scoop_root: &Path, bucket_index: &[CachedBucketEntry]) -> 
             license,
             held,
             install_path: active_dir,
+            launch_exe,
+            launch_args,
             other_versions,
             notes,
         });
@@ -577,5 +807,17 @@ mod tests {
 
         let winc = search_bucket_entries(&snap.bucket_entries, &snap.installed, "winc", "all", 20);
         assert_eq!(winc.first().map(|a| a.name.as_str()), Some("winc"));
+
+        if let Some(sevenzip_inst) = snap.installed.iter().find(|a| a.name == "7zip") {
+            let exe_name = sevenzip_inst
+                .launch_exe
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str());
+            assert_eq!(exe_name, Some("7zFM.exe"));
+        }
+        if let Some(uv_inst) = snap.installed.iter().find(|a| a.name == "uv") {
+            assert!(uv_inst.launch_exe.is_none());
+        }
     }
 }

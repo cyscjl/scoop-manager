@@ -1262,6 +1262,10 @@ fn detect_pe_subsystem(exe_path: &Path) -> PeSubsystem {
     }
 }
 
+pub(crate) fn is_gui_executable(exe_path: &Path) -> bool {
+    detect_pe_subsystem(exe_path) == PeSubsystem::Gui
+}
+
 fn collect_exes(dir: &Path, prefix: &str, depth: u8, out: &mut Vec<(String, u64, u8)>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;

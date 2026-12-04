@@ -13,8 +13,8 @@ use crate::scoop::release_parser::{
     save_manifest_to_local_bucket, ParsedRelease,
 };
 use crate::scoop::runner::{
-    open_directory, open_url, spawn_check_app_update, spawn_parse_release, spawn_scan,
-    spawn_scoop_task, spawn_stage_app_update, validate_token,
+    launch_executable, open_directory, open_url, spawn_check_app_update, spawn_parse_release,
+    spawn_scan, spawn_scoop_task, spawn_stage_app_update, validate_token,
 };
 use crate::scoop::scanner::{resolve_scoop_root, search_bucket_entries};
 use crate::settings::{
@@ -76,6 +76,11 @@ enum UiAction {
     },
     OpenDir(PathBuf),
     OpenUrl(String),
+    LaunchApp {
+        name: String,
+        exe_path: PathBuf,
+        args: Option<String>,
+    },
     OpenDetail(InstalledApp),
     PromptUninstall(String),
     GoToDiscoverWithQuery(String),
@@ -898,6 +903,17 @@ impl ScoopApp {
             }
             UiAction::OpenDir(path) => open_directory(&path),
             UiAction::OpenUrl(url) => open_url(&url),
+            UiAction::LaunchApp {
+                name,
+                exe_path,
+                args,
+            } => {
+                if let Err(err) = launch_executable(&exe_path, args.as_deref()) {
+                    ui.toast(format_args!("无法打开 {name}"))
+                        .description(err)
+                        .danger();
+                }
+            }
             UiAction::OpenDetail(app) => {
                 self.detail_app = Some(app);
                 ui.open_dialog("app_detail");
@@ -1132,6 +1148,15 @@ impl ScoopApp {
                                         .clicked()
                                 {
                                     pending = Some(UiAction::Update(app.name.clone()));
+                                }
+                                if let Some(ref exe) = app.launch_exe {
+                                    if ui.button("打开").outline().small().clicked() {
+                                        pending = Some(UiAction::LaunchApp {
+                                            name: app.name.clone(),
+                                            exe_path: exe.clone(),
+                                            args: app.launch_args.clone(),
+                                        });
+                                    }
                                 }
                                 if ui.button("详情").ghost().small().clicked() {
                                     pending = Some(UiAction::OpenDetail(app.clone()));
@@ -1853,6 +1878,33 @@ impl ScoopApp {
                                 }
                             });
                             row_divider(ui);
+                            if let Some(ref exe) = app.launch_exe {
+                                let rel_display = exe
+                                    .strip_prefix(&app.install_path)
+                                    .unwrap_or(exe)
+                                    .display()
+                                    .to_string();
+                                ui.row().w_fill().px(14).py(12).gap(12).children(|ui| {
+                                    ui.column().w_fill().gap(2).children(|ui| {
+                                        ui.text("主程序").font_medium();
+                                        ui.text(&rel_display).mono().text_sm().muted().truncate();
+                                    });
+                                    if ui
+                                        .button("打开")
+                                        .icon(IconName::ExternalLink)
+                                        .outline()
+                                        .small()
+                                        .clicked()
+                                    {
+                                        pending = Some(UiAction::LaunchApp {
+                                            name: app.name.clone(),
+                                            exe_path: exe.clone(),
+                                            args: app.launch_args.clone(),
+                                        });
+                                    }
+                                });
+                                row_divider(ui);
+                            }
                             ui.row().w_fill().px(14).py(12).gap(12).children(|ui| {
                                 ui.column().w_fill().gap(2).children(|ui| {
                                     ui.text("安装目录").font_medium();

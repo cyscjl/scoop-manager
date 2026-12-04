@@ -76,6 +76,18 @@ pub struct RawManifest {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+pub struct RawInstalledManifest {
+    pub version: Option<String>,
+    pub description: Option<StringOrVec>,
+    pub homepage: Option<String>,
+    pub license: Option<LicenseField>,
+    pub notes: Option<StringOrVec>,
+    pub shortcuts: Option<serde_json::Value>,
+    pub bin: Option<serde_json::Value>,
+    pub architecture: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
 pub struct RawInstallMeta {
     pub bucket: Option<String>,
     pub hold: Option<bool>,
@@ -94,6 +106,8 @@ pub struct InstalledApp {
     pub license: Option<String>,
     pub held: bool,
     pub install_path: PathBuf,
+    pub launch_exe: Option<PathBuf>,
+    pub launch_args: Option<String>,
     pub other_versions: Vec<String>,
     pub notes: Option<String>,
 }
