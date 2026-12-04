@@ -3191,7 +3191,8 @@ impl ScoopApp {
         pending
     }
 
-    fn render_tasks_page(&mut self, ui: &mut Ui<'_>) {
+    fn render_tasks_page(&mut self, ui: &mut Ui<'_>) -> Option<UiAction> {
+        let mut pending: Option<UiAction> = None;
         let t = ui.theme();
         let title = self
             .last_task_title
@@ -3202,6 +3203,7 @@ impl ScoopApp {
         let running = self.task_running;
         let success = self.last_task_success;
         let exit_code = self.last_exit_code;
+        let blocked_retry = self.blocked_retry.clone();
 
         ui.column().fill().px(24).py(16).gap(12).children(|ui| {
             section_header(ui, "当前 / 最近任务");
@@ -3237,6 +3239,22 @@ impl ScoopApp {
                     });
 
                     ui.row().gap(8).children(|ui| {
+                        if !running {
+                            if let Some((ref apps, ref req)) = blocked_retry {
+                                if ui
+                                    .button("关闭进程并重试")
+                                    .icon(IconName::Refresh)
+                                    .primary()
+                                    .small()
+                                    .clicked()
+                                {
+                                    pending = Some(UiAction::RetryWithKill {
+                                        apps: apps.clone(),
+                                        request: req.clone(),
+                                    });
+                                }
+                            }
+                        }
                         ui.switch(&mut self.logs_newest_first, "最新置顶");
                         if ui
                             .button("复制输出")
@@ -3304,6 +3322,7 @@ impl ScoopApp {
                     });
             }
         });
+        pending
     }
 
     fn render_modals(&mut self, ui: &mut Ui<'_>) -> Option<UiAction> {
@@ -4916,10 +4935,7 @@ impl App for ScoopApp {
                         NavPage::Buckets => self.render_buckets_page(ui),
                         NavPage::Cleanup => self.render_cleanup_page(ui),
                         NavPage::Checkup => self.render_checkup_page(ui),
-                        NavPage::Tasks => {
-                            self.render_tasks_page(ui);
-                            None
-                        }
+                        NavPage::Tasks => self.render_tasks_page(ui),
                     };
                     if page_action.is_some() {
                         pending_action = page_action;

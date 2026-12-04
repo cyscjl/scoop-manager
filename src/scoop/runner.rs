@@ -939,8 +939,9 @@ fn build_ps_script(request: &TaskRequest) -> String {
             parts.push(format!(
                 "Write-Host '> 正在关闭占用进程: {app}...'; \
                  $appDir = [System.IO.Path]::GetFullPath((Join-Path $env:SCOOP 'apps\\{app}')) + '\\'; \
-                 Get-Process | Where-Object {{ $_.Path -and $_.Path.StartsWith($appDir, [System.StringComparison]::OrdinalIgnoreCase) }} | Stop-Process -Force -ErrorAction SilentlyContinue; \
-                 Start-Sleep -Milliseconds 400"
+                 $procs = Get-Process | Where-Object {{ $_.Path -and $_.Path.StartsWith($appDir, [System.StringComparison]::OrdinalIgnoreCase) }}; \
+                 foreach ($p in $procs) {{ taskkill /F /T /PID $p.Id 2>$null | Out-Null; Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }}; \
+                 Start-Sleep -Milliseconds 700"
             ));
         }
     }
