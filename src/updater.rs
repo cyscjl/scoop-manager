@@ -77,6 +77,16 @@ pub fn select_self_update_asset(assets: &[ReleaseAsset]) -> Option<&ReleaseAsset
         })
 }
 
+pub fn is_version_covered_by_ready_restart(
+    ready: Option<&AppliedUpdate>,
+    candidate_ver: &str,
+) -> bool {
+    let Some(applied) = ready else {
+        return false;
+    };
+    !is_version_newer(candidate_ver, &applied.version)
+}
+
 pub fn check_app_update() -> Result<AppUpdateInfo, String> {
     match fetch_and_parse_release(APP_RELEASES_URL) {
         Ok(parsed) => {
@@ -821,5 +831,17 @@ mod tests {
             parse_relaunch_wait_pid(["scoop-manager.exe", "--relaunch-wait-pid", "not-a-pid"]),
             None
         );
+    }
+
+    #[test]
+    fn ready_restart_covers_same_or_older_versions_only() {
+        let ready = AppliedUpdate {
+            version: "1.2.1".into(),
+            relaunch_exe: PathBuf::from(r"D:\scoop\apps\scoop-manager\current\scoop-manager.exe"),
+        };
+        assert!(!is_version_covered_by_ready_restart(None, "1.2.1"));
+        assert!(is_version_covered_by_ready_restart(Some(&ready), "1.2.1"));
+        assert!(is_version_covered_by_ready_restart(Some(&ready), "1.2.0"));
+        assert!(!is_version_covered_by_ready_restart(Some(&ready), "1.2.2"));
     }
 }
