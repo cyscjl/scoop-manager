@@ -37,7 +37,10 @@ use crate::settings::{
     save_scoop_cli_config, scoop_config_path, set_startup_enabled, settings_dir,
     settings_file_path, AccentPreset, AppAppearance, AppSettings, ScoopCliConfig,
 };
-use crate::theme::{build_themes, card_group, content_bg, row_divider, section_header};
+use crate::theme::{
+    bucket_pill, build_themes, card_group, content_bg, row_divider, section_header, size_pill,
+    version_pill,
+};
 use crate::tray::{
     capture_main_window, hide_main_window, hide_main_window_if_visible, is_force_quit_requested,
     is_main_window_visible, wake_when_main_window_visible, TrayCommand, TrayController,
@@ -1553,7 +1556,7 @@ impl ScoopApp {
                     ui.key(&app.name, |ui| {
                         ui.row().w_fill().px(16).py(13).gap(12).children(|ui| {
                             if let Some(ref bmp) = icon_bmp {
-                                ui.image(bmp).size(28, 28);
+                                ui.image(bmp).size(32, 32);
                             } else {
                                 let fallback_icon = if !app.shims.is_empty() {
                                     IconName::Terminal
@@ -1562,36 +1565,37 @@ impl ScoopApp {
                                 };
                                 ui.container(
                                     Style::row()
-                                        .w(28)
-                                        .h(28)
+                                        .w(32)
+                                        .h(32)
                                         .center()
                                         .bg(icon_box_bg)
                                         .border(1, icon_box_border)
-                                        .rounded(6),
+                                        .rounded(8),
                                 )
                                 .children(|ui| {
-                                    ui.icon(fallback_icon).size(15).text_color(icon_muted);
+                                    ui.icon(fallback_icon).size(16).text_color(icon_muted);
                                 });
                             }
 
                             ui.column().w_fill().gap(4).children(|ui| {
-                                ui.row().gap(8).children(|ui| {
+                                ui.row().gap(6).children(|ui| {
                                     ui.text(&app.name).font_medium();
                                     if let Some(ref latest) = app.latest_version {
                                         if !app.held {
                                             ui.badge(format_args!("{} → {}", app.version, latest))
                                                 .primary();
                                         } else {
-                                            ui.badge(&app.version);
+                                            version_pill(ui, &app.version);
                                         }
                                     } else {
-                                        ui.badge(&app.version);
+                                        version_pill(ui, &app.version);
                                     }
                                     if let Some(ref b) = app.bucket {
-                                        ui.badge(b);
+                                        bucket_pill(ui, b);
                                     }
                                     if app.disk_bytes > 0 {
-                                        ui.text(format_bytes(app.disk_bytes)).text_sm().muted();
+                                        let size_label = format_bytes(app.disk_bytes);
+                                        size_pill(ui, &size_label, app.disk_bytes);
                                     }
                                     if app.held {
                                         ui.badge("已锁定").warning().icon(IconName::Lock);
@@ -1750,7 +1754,7 @@ impl ScoopApp {
                                                 .primary();
                                         }
                                         if let Some(ref b) = app.bucket {
-                                            ui.badge(b);
+                                            bucket_pill(ui, b);
                                         }
                                     });
                                     if !app.description.is_empty() {
@@ -1893,13 +1897,9 @@ impl ScoopApp {
                                     ui.row().gap(8).children(|ui| {
                                         ui.text(&item.name).font_medium();
                                         if !item.version.is_empty() {
-                                            ui.badge(&item.version);
+                                            version_pill(ui, &item.version);
                                         }
-                                        if item.official {
-                                            ui.badge(&item.bucket_name).primary();
-                                        } else {
-                                            ui.badge(&item.bucket_name);
-                                        }
+                                        bucket_pill(ui, &item.bucket_name);
                                         if item.stars > 0 {
                                             ui.text(format_args!("★ {}", item.stars))
                                                 .text_sm()
@@ -2015,10 +2015,10 @@ impl ScoopApp {
                         ui.key((&item.bucket, &item.name), |ui| {
                             ui.row().w_fill().px(16).py(13).gap(16).children(|ui| {
                                 ui.column().w_fill().gap(4).children(|ui| {
-                                    ui.row().gap(8).children(|ui| {
+                                    ui.row().gap(6).children(|ui| {
                                         ui.text(&item.name).font_medium();
-                                        ui.badge(&item.version);
-                                        ui.badge(&item.bucket);
+                                        version_pill(ui, &item.version);
+                                        bucket_pill(ui, &item.bucket);
                                         if let Some(ref inst_v) = item.installed_version {
                                             if item.has_update {
                                                 ui.badge(format_args!("已装 {inst_v} · 可更新"))
@@ -2406,9 +2406,9 @@ impl ScoopApp {
                             ui.key(&item.name, |ui| {
                                 ui.row().w_fill().px(16).py(12).gap(14).children(|ui| {
                                     ui.column().w_fill().gap(4).children(|ui| {
-                                        ui.row().gap(8).children(|ui| {
+                                        ui.row().gap(6).children(|ui| {
                                             ui.text(&item.name).font_medium();
-                                            ui.badge(&item.version);
+                                            version_pill(ui, &item.version);
                                             if item.github_repo.is_some() && item.has_autoupdate {
                                                 ui.badge("GitHub 自动检测").primary();
                                             }
@@ -2554,11 +2554,11 @@ impl ScoopApp {
                             ui.row().w_fill().px(16).py(13).gap(16).children(|ui| {
                                 ui.column().w_fill().gap(4).children(|ui| {
                                     ui.row().gap(8).children(|ui| {
-                                        ui.text(&bucket.name).font_medium();
+                                        bucket_pill(ui, &bucket.name);
                                         if bucket.is_git {
                                             ui.badge("Git");
                                         } else {
-                                            ui.badge("本地").primary();
+                                            ui.badge("本地").success();
                                         }
                                         ui.badge(format_args!("{} 个软件", bucket.manifest_count));
                                         if let Some(ref updated) = bucket.updated_at {
@@ -3332,14 +3332,18 @@ impl ScoopApp {
                                     ui.badge(format_args!("{} → {}", app.version, latest))
                                         .primary();
                                 } else {
-                                    ui.badge(&app.version);
+                                    version_pill(ui, &app.version);
                                 }
                             });
                             row_divider(ui);
                             ui.row().w_fill().px(14).py(12).children(|ui| {
                                 ui.text("所属软件源").muted();
                                 ui.spacer();
-                                ui.badge(app.bucket.as_deref().unwrap_or("未知"));
+                                if let Some(ref b) = app.bucket {
+                                    bucket_pill(ui, b);
+                                } else {
+                                    ui.badge("未知");
+                                }
                             });
                             row_divider(ui);
                             ui.row().w_fill().px(14).py(12).children(|ui| {
