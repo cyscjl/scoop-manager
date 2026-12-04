@@ -11,6 +11,7 @@ use serde_json::{Map, Value};
 
 use super::local_bucket::check_and_update_local_manifests_native;
 use super::models::{LogLine, ScoopSnapshot, TaskExpectation, TaskRequest, WorkerMessage};
+use super::online_search::search_scoop_online;
 use super::release_parser::{enrich_installed_manifest_bins, fetch_and_parse_release};
 use super::scanner::load_snapshot;
 use crate::updater::{check_app_update, download_and_stage_update, AppUpdateInfo};
@@ -868,6 +869,14 @@ pub fn spawn_parse_release(raw_url: String, tx: Sender<WorkerMessage>, waker: Wa
     });
 }
 
+pub fn spawn_online_search(query: String, tx: Sender<WorkerMessage>, waker: Waker) {
+    std::thread::spawn(move || {
+        let result = search_scoop_online(&query, 30);
+        let _ = tx.send(WorkerMessage::OnlineSearchReady { query, result });
+        waker.wake();
+    });
+}
+
 pub fn spawn_check_app_update(manual: bool, tx: Sender<WorkerMessage>, waker: Waker) {
     std::thread::spawn(move || {
         let result = check_app_update();
@@ -1323,7 +1332,10 @@ pub fn open_directory(path: &std::path::Path) {
 }
 
 pub fn open_url(url: &str) {
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
+    if !(url.starts_with("https://")
+        || url.starts_with("http://")
+        || url.starts_with("ms-settings:"))
+    {
         return;
     }
     let mut cmd = Command::new("cmd.exe");

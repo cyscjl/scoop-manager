@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use cpui::Bitmap;
 use serde::Deserialize;
 
+use super::online_search::OnlineBucketApp;
 use super::release_parser::ParsedRelease;
 use crate::updater::{AppUpdateInfo, StagedUpdate};
 
@@ -210,6 +211,10 @@ pub struct TaskRequest {
 pub enum WorkerMessage {
     SnapshotReady(ScoopSnapshot),
     ReleaseParsed(Result<ParsedRelease, String>),
+    OnlineSearchReady {
+        query: String,
+        result: Result<(usize, Vec<OnlineBucketApp>), String>,
+    },
     AppUpdateChecked {
         manual: bool,
         result: Result<AppUpdateInfo, String>,

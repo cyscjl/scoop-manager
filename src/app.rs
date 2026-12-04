@@ -9,6 +9,7 @@ use crate::scoop::backup::{
     build_backup_bundle, build_restore_plan, build_restore_ps_script, export_backup_to_file,
     load_backup_from_file, write_local_manifests_from_bundle, ScoopBackupBundle,
 };
+use crate::scoop::checkup::{run_environment_checkup, CheckFixAction, CheckStatus, CheckupItem};
 use crate::scoop::local_bucket::{
     delete_local_manifest, list_local_manifests, local_bucket_dir, read_local_manifest_raw,
     save_local_manifest_raw, LocalManifestSummary,
@@ -17,14 +18,16 @@ use crate::scoop::models::{
     BucketApp, BucketDetail, CacheStats, CachedBucketEntry, InstalledApp, LogLine, OldVersionEntry,
     TaskExpectation, TaskRequest, WorkerMessage,
 };
+use crate::scoop::online_search::OnlineBucketApp;
 use crate::scoop::release_parser::{
     generate_manifest_json, looks_like_release_url, sanitize_app_name,
     save_manifest_to_local_bucket, ParsedRelease,
 };
 use crate::scoop::runner::{
     create_desktop_shortcut, launch_executable, open_directory, open_terminal_for_app, open_url,
-    spawn_check_app_update, spawn_check_local_manifests, spawn_custom_ps_task, spawn_parse_release,
-    spawn_scan, spawn_scoop_task, spawn_stage_app_update, validate_bucket_url, validate_token,
+    spawn_check_app_update, spawn_check_local_manifests, spawn_custom_ps_task, spawn_online_search,
+    spawn_parse_release, spawn_scan, spawn_scoop_task, spawn_stage_app_update, validate_bucket_url,
+    validate_token,
 };
 use crate::scoop::scanner::{
     format_bytes, resolve_scoop_root, search_bucket_entries, KNOWN_BUCKETS,
@@ -68,6 +71,7 @@ pub enum NavPage {
     GitInstall,
     Buckets,
     Cleanup,
+    Checkup,
     Tasks,
 }
 
@@ -77,6 +81,14 @@ enum UiAction {
         name: String,
         bucket: String,
     },
+    AddBucketAndInstall {
+        app_name: String,
+        bucket_name: String,
+        bucket_repo: String,
+        official: bool,
+    },
+    SearchOnline(String),
+    RunCheckup,
     Update(String),
     UpdateAll(Vec<String>),
     RefreshBuckets,
@@ -180,12 +192,20 @@ pub struct ScoopApp {
     installed_bucket: String,
     installed_sort: usize,
 
+    discover_mode: usize,
     discover_query: String,
     discover_bucket: String,
     last_search_query: String,
     last_search_bucket: String,
     search_dirty: bool,
     search_results: Vec<BucketApp>,
+    online_searching: bool,
+    online_query_last: String,
+    online_total: usize,
+    online_results: Vec<OnlineBucketApp>,
+    online_error: Option<String>,
+
+    checkup_items: Vec<CheckupItem>,
 
     detail_app: Option<InstalledApp>,
     uninstall_target: Option<String>,
@@ -300,12 +320,19 @@ impl ScoopApp {
             sidebar_query: String::new(),
             installed_bucket: String::from("all"),
             installed_sort: 0,
+            discover_mode: 0,
             discover_query: String::new(),
             discover_bucket: String::from("all"),
             last_search_query: String::new(),
             last_search_bucket: String::from("all"),
             search_dirty: true,
             search_results: Vec::new(),
+            online_searching: false,
+            online_query_last: String::new(),
+            online_total: 0,
+            online_results: Vec::new(),
+            online_error: None,
+            checkup_items: Vec::new(),
             detail_app: None,
             uninstall_target: None,
             uninstall_purge,
@@ -546,6 +573,7 @@ impl ScoopApp {
                     self.cache_stats = snap.cache_stats;
                     self.old_versions = snap.old_versions;
                     self.local_manifests = list_local_manifests(&self.scoop_root);
+                    self.checkup_items = run_environment_checkup(&self.scoop_root);
                     self.scanning = false;
                     self.search_dirty = true;
 
@@ -591,6 +619,20 @@ impl ScoopApp {
                         Err(err) => {
                             self.git_parse_error = Some(err);
                             self.parsed_release = None;
+                        }
+                    }
+                }
+                WorkerMessage::OnlineSearchReady { query, result } => {
+                    self.online_searching = false;
+                    self.online_query_last = query;
+                    match result {
+                        Ok((total, items)) => {
+                            self.online_total = total;
+                            self.online_results = items;
+                            self.online_error = None;
+                        }
+                        Err(err) => {
+                            self.online_error = Some(err);
                         }
                     }
                 }
@@ -853,6 +895,58 @@ impl ScoopApp {
                     quiet: false,
                 };
                 spawn_scoop_task(self.scoop_root.clone(), req, self.tx.clone(), ui.waker());
+            }
+            UiAction::AddBucketAndInstall {
+                app_name,
+                bucket_name,
+                bucket_repo,
+                official,
+            } => {
+                if self.task_running
+                    || !validate_token(&app_name)
+                    || !validate_token(&bucket_name)
+                    || bucket_name.contains('/')
+                {
+                    return;
+                }
+                let add_cmd = if official {
+                    format!("scoop bucket add {bucket_name}")
+                } else if validate_bucket_url(&bucket_repo) {
+                    format!("scoop bucket add {bucket_name} {bucket_repo}")
+                } else {
+                    ui.toast("软件源仓库链接格式无效").danger();
+                    return;
+                };
+                let script = format!(
+                    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+                     $OutputEncoding = [System.Text.Encoding]::UTF8; \
+                     Write-Host '> 添加软件源 {bucket_name}...'; \
+                     {add_cmd}; \
+                     Write-Host '> 安装 {bucket_name}/{app_name}...'; \
+                     scoop install {bucket_name}/{app_name}"
+                );
+                spawn_custom_ps_task(
+                    self.scoop_root.clone(),
+                    format!("加源并安装 {app_name}"),
+                    format!("> {add_cmd} && scoop install {bucket_name}/{app_name}"),
+                    script,
+                    self.tx.clone(),
+                    ui.waker(),
+                );
+                self.page = NavPage::Tasks;
+            }
+            UiAction::SearchOnline(query) => {
+                let q = query.trim().to_owned();
+                if q.is_empty() || self.online_searching {
+                    return;
+                }
+                self.online_searching = true;
+                self.online_error = None;
+                spawn_online_search(q, self.tx.clone(), ui.waker());
+            }
+            UiAction::RunCheckup => {
+                self.checkup_items = run_environment_checkup(&self.scoop_root);
+                ui.toast("环境体检已刷新").success();
             }
             UiAction::Update(name) => {
                 if self.task_running || !validate_token(&name) {
@@ -1701,18 +1795,179 @@ impl ScoopApp {
         let busy = self.task_running;
 
         ui.scroll().fill().px(24).py(16).gap(6).children(|ui| {
+            ui.tabs(
+                &mut self.discover_mode,
+                &[(0usize, "本地软件源"), (1usize, "全网在线搜索 (scoop.sh)")],
+            )
+            .line();
+
             card_group(ui, |ui| {
                 ui.row().w_fill().px(12).py(10).gap(10).children(|ui| {
+                    let placeholder = if self.discover_mode == 1 {
+                        "输入关键词全网检索所有 Scoop 软件源（如 neovim、ffmpeg、obsidian）…"
+                    } else {
+                        "输入软件名、描述，或直接粘贴 Git Releases 链接…"
+                    };
                     let resp = ui
                         .text_input(&mut self.discover_query)
-                        .placeholder("输入软件名、描述，或直接粘贴 Git Releases 链接…")
+                        .placeholder(placeholder)
                         .icon(IconName::Search)
                         .clearable()
                         .response();
+                    let submitted = resp.submitted();
                     *discover_input_out = Some(resp);
-                    ui.select(&mut self.discover_bucket, &bucket_opts).w(140);
+                    if self.discover_mode == 0 {
+                        ui.select(&mut self.discover_bucket, &bucket_opts).w(140);
+                    } else if ui
+                        .button(if self.online_searching {
+                            "搜索中…"
+                        } else {
+                            "在线搜索"
+                        })
+                        .icon(IconName::Globe)
+                        .primary()
+                        .disabled(self.online_searching || self.discover_query.trim().is_empty())
+                        .clicked()
+                        || (submitted && !self.discover_query.trim().is_empty())
+                    {
+                        pending = Some(UiAction::SearchOnline(self.discover_query.clone()));
+                    }
                 });
             });
+
+            if self.discover_mode == 1 {
+                if self.online_searching {
+                    ui.row().w_fill().py(28).center().gap(8).children(|ui| {
+                        ui.spinner();
+                        ui.text("正在检索 scoop.sh 全网软件索引…").muted();
+                    });
+                    return;
+                }
+                if let Some(ref err) = self.online_error {
+                    let danger = ui.theme().danger;
+                    card_group(ui, |ui| {
+                        ui.row().w_fill().px(16).py(12).gap(8).children(|ui| {
+                            ui.icon(IconName::Error).text_color(danger);
+                            ui.text(err).text_sm().text_color(danger);
+                        });
+                    });
+                }
+                let online_list = self.online_results.clone();
+                if online_list.is_empty() {
+                    if self.online_query_last.is_empty() {
+                        ui.empty("全网搜索未添加的 Scoop 软件源")
+                            .icon(IconName::Globe)
+                            .description("输入关键词按回车或点击「在线搜索」，可检索官方及社区全网源并支持一键加源安装。");
+                    } else {
+                        ui.empty("未在全网索引中找到匹配软件")
+                            .icon(IconName::Search)
+                            .description("可尝试更换英文关键词，或直接前往「链接安装」粘贴 GitHub Releases 链接。");
+                    }
+                    return;
+                }
+
+                section_header(
+                    ui,
+                    &format!(
+                        "全网搜索结果（显示前 {} 项，共 {} 项）",
+                        online_list.len(),
+                        self.online_total
+                    ),
+                );
+                card_group(ui, |ui| {
+                    for (idx, item) in online_list.iter().enumerate() {
+                        if idx > 0 {
+                            row_divider(ui);
+                        }
+                        let is_installed = self
+                            .installed
+                            .iter()
+                            .any(|a| a.name.eq_ignore_ascii_case(&item.name));
+                        let bucket_added = self
+                            .buckets
+                            .iter()
+                            .any(|b| b.eq_ignore_ascii_case(&item.bucket_name));
+                        ui.key((&item.bucket_repo, &item.name), |ui| {
+                            ui.row().w_fill().px(16).py(13).gap(16).children(|ui| {
+                                ui.column().w_fill().gap(4).children(|ui| {
+                                    ui.row().gap(8).children(|ui| {
+                                        ui.text(&item.name).font_medium();
+                                        if !item.version.is_empty() {
+                                            ui.badge(&item.version);
+                                        }
+                                        if item.official {
+                                            ui.badge(&item.bucket_name).primary();
+                                        } else {
+                                            ui.badge(&item.bucket_name);
+                                        }
+                                        if item.stars > 0 {
+                                            ui.text(format_args!("★ {}", item.stars))
+                                                .text_sm()
+                                                .muted();
+                                        }
+                                        if is_installed {
+                                            ui.badge("已安装").success().icon(IconName::Check);
+                                        } else if !bucket_added {
+                                            ui.badge("未添加源").warning();
+                                        }
+                                    });
+                                    let desc = if item.description.is_empty() {
+                                        item.bucket_repo.as_str()
+                                    } else {
+                                        item.description.as_str()
+                                    };
+                                    ui.text(desc).text_sm().muted().truncate();
+                                });
+                                ui.row().gap(6).children(|ui| {
+                                    if let Some(ref hp) = item.homepage {
+                                        if ui
+                                            .button("主页")
+                                            .icon(IconName::ExternalLink)
+                                            .ghost()
+                                            .small()
+                                            .clicked()
+                                        {
+                                            pending = Some(UiAction::OpenUrl(hp.clone()));
+                                        }
+                                    }
+                                    if !is_installed {
+                                        if bucket_added {
+                                            if ui
+                                                .button("安装")
+                                                .icon(IconName::Download)
+                                                .primary()
+                                                .small()
+                                                .disabled(busy)
+                                                .clicked()
+                                            {
+                                                pending = Some(UiAction::Install {
+                                                    name: item.name.clone(),
+                                                    bucket: item.bucket_name.clone(),
+                                                });
+                                            }
+                                        } else if ui
+                                            .button("加源并安装")
+                                            .icon(IconName::Plus)
+                                            .primary()
+                                            .small()
+                                            .disabled(busy)
+                                            .clicked()
+                                        {
+                                            pending = Some(UiAction::AddBucketAndInstall {
+                                                app_name: item.name.clone(),
+                                                bucket_name: item.bucket_name.clone(),
+                                                bucket_repo: item.bucket_repo.clone(),
+                                                official: item.official,
+                                            });
+                                        }
+                                    }
+                                });
+                            });
+                        });
+                    }
+                });
+                return;
+            }
 
             let url_candidate = self.discover_query.trim().to_owned();
             if looks_like_release_url(&url_candidate) {
@@ -2779,6 +3034,158 @@ impl ScoopApp {
                     }
                 });
             }
+        });
+
+        pending
+    }
+
+    fn render_checkup_page(&mut self, ui: &mut Ui<'_>) -> Option<UiAction> {
+        let mut pending: Option<UiAction> = None;
+        if self.checkup_items.is_empty() {
+            self.checkup_items = run_environment_checkup(&self.scoop_root);
+        }
+        let items = self.checkup_items.clone();
+        let ok_count = items.iter().filter(|i| i.status == CheckStatus::Ok).count();
+        let warn_count = items
+            .iter()
+            .filter(|i| i.status == CheckStatus::Warning)
+            .count();
+        let busy = self.task_running;
+        let t = ui.theme();
+        let ok_color = t.success;
+        let warn_color = t.warning;
+        let muted_color = t.muted_foreground;
+
+        ui.scroll().fill().px(24).py(16).gap(10).children(|ui| {
+            section_header(ui, "Scoop 运行环境体检");
+            card_group(ui, |ui| {
+                ui.row().w_fill().px(16).py(14).gap(16).children(|ui| {
+                    ui.column().w_fill().gap(4).children(|ui| {
+                        ui.row().gap(8).children(|ui| {
+                            ui.text("环境状态概览").font_medium();
+                            ui.badge(format_args!("通过 {ok_count}")).success();
+                            if warn_count > 0 {
+                                ui.badge(format_args!("待修复 {warn_count}")).warning();
+                            } else {
+                                ui.badge("全部核心项健康").success();
+                            }
+                        });
+                        ui.text("自动检查 Windows 长路径、开发者模式、7zip/Git/aria2 组件及性能建议。")
+                            .text_sm()
+                            .muted();
+                    });
+                    if ui
+                        .button("重新体检")
+                        .icon(IconName::Refresh)
+                        .primary()
+                        .small()
+                        .clicked()
+                    {
+                        pending = Some(UiAction::RunCheckup);
+                    }
+                });
+            });
+
+            section_header(ui, &format!("检查明细（{} 项）", items.len()));
+            card_group(ui, |ui| {
+                for (idx, item) in items.iter().enumerate() {
+                    if idx > 0 {
+                        row_divider(ui);
+                    }
+                    ui.key(item.id, |ui| {
+                        ui.row().w_fill().px(16).py(13).gap(12).children(|ui| {
+                            match item.status {
+                                CheckStatus::Ok => {
+                                    ui.icon(IconName::Check).size(18).text_color(ok_color);
+                                }
+                                CheckStatus::Warning => {
+                                    ui.icon(IconName::Warning).size(18).text_color(warn_color);
+                                }
+                                CheckStatus::Info => {
+                                    ui.icon(IconName::Info).size(18).text_color(muted_color);
+                                }
+                            }
+                            ui.column().w_fill().gap(3).children(|ui| {
+                                ui.row().gap(8).children(|ui| {
+                                    ui.text(&item.title).font_medium();
+                                    match item.status {
+                                        CheckStatus::Ok => {
+                                            ui.badge("正常").success();
+                                        }
+                                        CheckStatus::Warning => {
+                                            ui.badge("建议修复").warning();
+                                        }
+                                        CheckStatus::Info => {
+                                            ui.badge("可选优化");
+                                        }
+                                    }
+                                });
+                                ui.text(&item.detail).text_sm().muted();
+                            });
+
+                            if let Some(ref label) = item.fix_label {
+                                match &item.fix_action {
+                                    CheckFixAction::None => {}
+                                    CheckFixAction::InstallApp(spec) => {
+                                        if let Some((bucket, name)) = spec.split_once('/') {
+                                            if ui
+                                                .button(label)
+                                                .icon(IconName::Download)
+                                                .primary()
+                                                .small()
+                                                .disabled(busy)
+                                                .clicked()
+                                            {
+                                                pending = Some(UiAction::Install {
+                                                    name: name.to_owned(),
+                                                    bucket: bucket.to_owned(),
+                                                });
+                                            }
+                                        }
+                                    }
+                                    CheckFixAction::CopyCommand(cmd_text) => {
+                                        if ui
+                                            .button(label)
+                                            .icon(IconName::Copy)
+                                            .outline()
+                                            .small()
+                                            .clicked()
+                                        {
+                                            ui.copy_text(cmd_text);
+                                            ui.toast("已复制 PowerShell 命令")
+                                                .description("请粘贴到管理员 PowerShell 终端运行")
+                                                .success();
+                                        }
+                                    }
+                                    CheckFixAction::OpenUrl(url) => {
+                                        if ui
+                                            .button(label)
+                                            .icon(IconName::ExternalLink)
+                                            .outline()
+                                            .small()
+                                            .clicked()
+                                        {
+                                            pending = Some(UiAction::OpenUrl(url.clone()));
+                                        }
+                                    }
+                                    CheckFixAction::OpenSettingsScoop => {
+                                        if ui
+                                            .button(label)
+                                            .icon(IconName::Settings)
+                                            .outline()
+                                            .small()
+                                            .clicked()
+                                        {
+                                            self.open_settings();
+                                            self.settings_tab = SettingsTab::Scoop;
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    });
+                }
+            });
         });
 
         pending
@@ -4303,6 +4710,20 @@ impl App for ScoopApp {
                                 .icon(IconName::HardDrive);
                         }
 
+                        let checkup_warns = self
+                            .checkup_items
+                            .iter()
+                            .filter(|i| i.status == CheckStatus::Warning)
+                            .count();
+                        if checkup_warns > 0 {
+                            ui.sidebar_item(&mut self.page, NavPage::Checkup, "环境体检")
+                                .icon(IconName::ShieldCheck)
+                                .badge(checkup_warns);
+                        } else {
+                            ui.sidebar_item(&mut self.page, NavPage::Checkup, "环境体检")
+                                .icon(IconName::ShieldCheck);
+                        }
+
                         ui.sidebar_label("活动");
                         if self.task_running {
                             ui.sidebar_item(&mut self.page, NavPage::Tasks, "任务输出")
@@ -4361,6 +4782,7 @@ impl App for ScoopApp {
                         NavPage::GitInstall => "链接安装",
                         NavPage::Buckets => "软件源",
                         NavPage::Cleanup => "清理与迁移",
+                        NavPage::Checkup => "环境体检",
                         NavPage::Tasks => "任务输出",
                     };
                     let bucket_opts = self.bucket_select_options();
@@ -4489,6 +4911,7 @@ impl App for ScoopApp {
                         }
                         NavPage::Buckets => self.render_buckets_page(ui),
                         NavPage::Cleanup => self.render_cleanup_page(ui),
+                        NavPage::Checkup => self.render_checkup_page(ui),
                         NavPage::Tasks => {
                             self.render_tasks_page(ui);
                             None
@@ -4561,12 +4984,19 @@ mod tests {
             NavPage::GitInstall,
             NavPage::Buckets,
             NavPage::Cleanup,
+            NavPage::Checkup,
             NavPage::Tasks,
         ] {
             app.set_page(page);
             ctx.frame(&mut target, &mut app);
             ctx.frame(&mut target, &mut app);
         }
+
+        // Also render online search mode inside Discover page
+        app.set_page(NavPage::Discover);
+        app.discover_mode = 1;
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
 
         // Also render local manifests tab inside Buckets page
         app.set_page(NavPage::Buckets);
