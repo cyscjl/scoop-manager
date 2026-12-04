@@ -144,6 +144,7 @@ enum UiAction {
     RetryWithKill {
         apps: Vec<String>,
         request: TaskRequest,
+        relaunch_after: bool,
     },
     SwitchToTasks,
     ParseReleaseUrl(String),
@@ -479,6 +480,7 @@ impl ScoopApp {
                     scoop_args: vec!["update".into()],
                     expectation: TaskExpectation::None,
                     kill_apps_first: Vec::new(),
+                    relaunch_apps_after: Vec::new(),
                     auto_shim_after_install: false,
                     sync_local_checkver: self.settings.sync_local_on_refresh,
                     cleanup_after_update: Vec::new(),
@@ -754,6 +756,7 @@ impl ScoopApp {
                     failure_reason,
                     blocked_by_running,
                     failed_request,
+                    relaunched_apps,
                     quiet,
                     was_bucket_sync,
                 } => {
@@ -795,6 +798,7 @@ impl ScoopApp {
                                             targets: updatable,
                                         },
                                         kill_apps_first: Vec::new(),
+                                        relaunch_apps_after: Vec::new(),
                                         auto_shim_after_install: false,
                                         sync_local_checkver: false,
                                         cleanup_after_update: cleanup,
@@ -836,9 +840,18 @@ impl ScoopApp {
                             ));
                         }
                     } else if success {
-                        ui.toast(format_args!("{title} 已完成"))
+                        if relaunched_apps.is_empty() {
+                            ui.toast(format_args!("{title} 已完成"))
+                                .success()
+                                .action("查看输出", AppCommand::ShowTasks);
+                        } else {
+                            ui.toast(format_args!(
+                                "{title} 已完成，已重新打开 {}",
+                                relaunched_apps.join("、")
+                            ))
                             .success()
                             .action("查看输出", AppCommand::ShowTasks);
+                        }
                     } else if !blocked_by_running.is_empty() {
                         if let Some(req) = failed_request {
                             self.blocked_retry = Some((blocked_by_running.clone(), req));
@@ -892,6 +905,7 @@ impl ScoopApp {
                     scoop_args: vec!["install".into(), target],
                     expectation: TaskExpectation::Installed(name),
                     kill_apps_first: Vec::new(),
+                    relaunch_apps_after: Vec::new(),
                     auto_shim_after_install: false,
                     sync_local_checkver: false,
                     cleanup_after_update: Vec::new(),
@@ -973,6 +987,7 @@ impl ScoopApp {
                         targets: vec![(name, old_ver)],
                     },
                     kill_apps_first: Vec::new(),
+                    relaunch_apps_after: Vec::new(),
                     auto_shim_after_install: false,
                     sync_local_checkver: false,
                     cleanup_after_update: cleanup,
@@ -1013,6 +1028,7 @@ impl ScoopApp {
                     scoop_args: args,
                     expectation: TaskExpectation::Updated { targets },
                     kill_apps_first: Vec::new(),
+                    relaunch_apps_after: Vec::new(),
                     auto_shim_after_install: false,
                     sync_local_checkver: false,
                     cleanup_after_update: cleanup,
@@ -1030,6 +1046,7 @@ impl ScoopApp {
                     scoop_args: vec!["update".into()],
                     expectation: TaskExpectation::None,
                     kill_apps_first: Vec::new(),
+                    relaunch_apps_after: Vec::new(),
                     auto_shim_after_install: false,
                     sync_local_checkver: self.settings.sync_local_on_refresh,
                     cleanup_after_update: Vec::new(),
@@ -1066,6 +1083,7 @@ impl ScoopApp {
                     scoop_args: args,
                     expectation: TaskExpectation::None,
                     kill_apps_first: Vec::new(),
+                    relaunch_apps_after: Vec::new(),
                     auto_shim_after_install: false,
                     sync_local_checkver: false,
                     cleanup_after_update: Vec::new(),
@@ -1083,6 +1101,7 @@ impl ScoopApp {
                     scoop_args: vec!["bucket".into(), "rm".into(), name],
                     expectation: TaskExpectation::None,
                     kill_apps_first: Vec::new(),
+                    relaunch_apps_after: Vec::new(),
                     auto_shim_after_install: false,
                     sync_local_checkver: false,
                     cleanup_after_update: Vec::new(),
@@ -1132,6 +1151,7 @@ impl ScoopApp {
                     scoop_args: vec!["cache".into(), "rm".into(), "*".into()],
                     expectation: TaskExpectation::None,
                     kill_apps_first: Vec::new(),
+                    relaunch_apps_after: Vec::new(),
                     auto_shim_after_install: false,
                     sync_local_checkver: false,
                     cleanup_after_update: Vec::new(),
@@ -1157,6 +1177,7 @@ impl ScoopApp {
                     scoop_args: vec!["cleanup".into(), arg],
                     expectation: TaskExpectation::None,
                     kill_apps_first: Vec::new(),
+                    relaunch_apps_after: Vec::new(),
                     auto_shim_after_install: false,
                     sync_local_checkver: false,
                     cleanup_after_update: Vec::new(),
@@ -1173,6 +1194,7 @@ impl ScoopApp {
                     scoop_args: vec!["reset".into(), format!("{name}@{version}")],
                     expectation: TaskExpectation::None,
                     kill_apps_first: Vec::new(),
+                    relaunch_apps_after: Vec::new(),
                     auto_shim_after_install: false,
                     sync_local_checkver: false,
                     cleanup_after_update: Vec::new(),
@@ -1269,6 +1291,7 @@ impl ScoopApp {
                     scoop_args: args,
                     expectation: TaskExpectation::Uninstalled { name, purge },
                     kill_apps_first: Vec::new(),
+                    relaunch_apps_after: Vec::new(),
                     auto_shim_after_install: false,
                     sync_local_checkver: false,
                     cleanup_after_update: Vec::new(),
@@ -1291,6 +1314,7 @@ impl ScoopApp {
                     scoop_args: vec![sub.into(), name],
                     expectation: TaskExpectation::None,
                     kill_apps_first: Vec::new(),
+                    relaunch_apps_after: Vec::new(),
                     auto_shim_after_install: false,
                     sync_local_checkver: false,
                     cleanup_after_update: Vec::new(),
@@ -1351,11 +1375,28 @@ impl ScoopApp {
                 self.search_dirty = true;
                 self.page = NavPage::Discover;
             }
-            UiAction::RetryWithKill { apps, mut request } => {
+            UiAction::RetryWithKill {
+                apps,
+                mut request,
+                relaunch_after,
+            } => {
                 if self.task_running {
                     return;
                 }
-                request.kill_apps_first = apps;
+                request.kill_apps_first = apps.clone();
+                if relaunch_after {
+                    for app in apps {
+                        if !request
+                            .relaunch_apps_after
+                            .iter()
+                            .any(|existing| existing.eq_ignore_ascii_case(&app))
+                        {
+                            request.relaunch_apps_after.push(app);
+                        }
+                    }
+                } else {
+                    request.relaunch_apps_after.clear();
+                }
                 spawn_scoop_task(self.scoop_root.clone(), request, self.tx.clone(), ui.waker());
             }
             UiAction::SwitchToTasks => {
@@ -1407,6 +1448,7 @@ impl ScoopApp {
                         scoop_args: vec!["install".into(), format!("local/{clean_name}")],
                         expectation: TaskExpectation::Installed(clean_name),
                         kill_apps_first: Vec::new(),
+                        relaunch_apps_after: Vec::new(),
                         auto_shim_after_install: self.draft_auto_shim,
                         sync_local_checkver: false,
                         cleanup_after_update: Vec::new(),
@@ -3239,22 +3281,6 @@ impl ScoopApp {
                     });
 
                     ui.row().gap(8).children(|ui| {
-                        if !running {
-                            if let Some((ref apps, ref req)) = blocked_retry {
-                                if ui
-                                    .button("关闭进程并重试")
-                                    .icon(IconName::Refresh)
-                                    .primary()
-                                    .small()
-                                    .clicked()
-                                {
-                                    pending = Some(UiAction::RetryWithKill {
-                                        apps: apps.clone(),
-                                        request: req.clone(),
-                                    });
-                                }
-                            }
-                        }
                         ui.switch(&mut self.logs_newest_first, "最新置顶");
                         if ui
                             .button("复制输出")
@@ -3284,6 +3310,78 @@ impl ScoopApp {
                         }
                     });
                 });
+
+                if !running {
+                    if let Some((ref apps, ref req)) = blocked_retry {
+                        let is_cleanup = req
+                            .scoop_args
+                            .first()
+                            .is_some_and(|a| a.eq_ignore_ascii_case("cleanup"));
+                        let can_relaunch =
+                            !matches!(req.expectation, TaskExpectation::Uninstalled { .. });
+                        row_divider(ui);
+                        ui.row().w_fill().px(16).py(10).gap(12).children(|ui| {
+                            ui.column().w_fill().children(|ui| {
+                                ui.text(format_args!(
+                                    "检测到 {} 正在运行导致文件占用",
+                                    apps.join("、")
+                                ))
+                                .text_sm()
+                                .muted();
+                            });
+                            ui.row().gap(8).children(|ui| {
+                                if can_relaunch {
+                                    if ui
+                                        .button(if is_cleanup {
+                                            "仅关闭并清理"
+                                        } else {
+                                            "仅关闭并重试"
+                                        })
+                                        .icon(IconName::Refresh)
+                                        .outline()
+                                        .small()
+                                        .clicked()
+                                    {
+                                        pending = Some(UiAction::RetryWithKill {
+                                            apps: apps.clone(),
+                                            request: req.clone(),
+                                            relaunch_after: false,
+                                        });
+                                    }
+                                    if ui
+                                        .button(if is_cleanup {
+                                            "关闭清理并重开"
+                                        } else {
+                                            "关闭重试并重开"
+                                        })
+                                        .icon(IconName::Play)
+                                        .primary()
+                                        .small()
+                                        .clicked()
+                                    {
+                                        pending = Some(UiAction::RetryWithKill {
+                                            apps: apps.clone(),
+                                            request: req.clone(),
+                                            relaunch_after: true,
+                                        });
+                                    }
+                                } else if ui
+                                    .button("关闭进程并重试")
+                                    .icon(IconName::Refresh)
+                                    .primary()
+                                    .small()
+                                    .clicked()
+                                {
+                                    pending = Some(UiAction::RetryWithKill {
+                                        apps: apps.clone(),
+                                        request: req.clone(),
+                                        relaunch_after: false,
+                                    });
+                                }
+                            });
+                        });
+                    }
+                }
             });
 
             section_header(ui, "命令输出");
@@ -3664,6 +3762,21 @@ impl ScoopApp {
 
         if let Some((apps, req)) = self.blocked_retry.clone() {
             let app_list = apps.join("、");
+            let is_cleanup = req
+                .scoop_args
+                .first()
+                .is_some_and(|a| a.eq_ignore_ascii_case("cleanup"));
+            let can_relaunch = !matches!(req.expectation, TaskExpectation::Uninstalled { .. });
+            let retry_only_label = if is_cleanup {
+                "仅关闭并清理"
+            } else {
+                "仅关闭并重试"
+            };
+            let retry_relaunch_label = if is_cleanup {
+                "关闭清理并重开"
+            } else {
+                "关闭重试并重开"
+            };
             ui.dialog("running_process_blocked")
                 .title(format_args!("{app_list} 正在运行"))
                 .children(|ui| {
@@ -3674,22 +3787,54 @@ impl ScoopApp {
                         ui.row().w_fill().px(14).py(12).gap(12).children(|ui| {
                             ui.column().w_fill().gap(2).children(|ui| {
                                 ui.text("自动关闭占用进程并重试").font_medium();
-                                ui.text("仅结束该软件安装目录下的运行进程，随后立即重新执行操作")
-                                    .text_sm()
-                                    .muted();
+                                ui.text(if can_relaunch {
+                                    "仅结束该软件安装目录下的运行进程；选择重开将在完成后自动启动最新主程序"
+                                } else {
+                                    "仅结束该软件安装目录下的运行进程，随后立即重新执行操作"
+                                })
+                                .text_sm()
+                                .muted();
                             });
+                            if ui.button("查看输出").ghost().small().clicked() {
+                                ui.close_dialog("running_process_blocked");
+                                pending = Some(UiAction::SwitchToTasks);
+                            }
                         });
                     });
 
                     ui.row().w_fill().gap(8).justify_end().children(|ui| {
-                        if ui.button("查看输出").ghost().clicked() {
-                            ui.close_dialog("running_process_blocked");
-                            pending = Some(UiAction::SwitchToTasks);
-                        }
-                        if ui.button("取消").outline().clicked() {
+                        if ui.button("取消").ghost().clicked() {
                             ui.close_dialog("running_process_blocked");
                         }
-                        if ui
+                        if can_relaunch {
+                            if ui
+                                .button(retry_only_label)
+                                .outline()
+                                .disabled(busy)
+                                .clicked()
+                            {
+                                ui.close_dialog("running_process_blocked");
+                                pending = Some(UiAction::RetryWithKill {
+                                    apps: apps.clone(),
+                                    request: req.clone(),
+                                    relaunch_after: false,
+                                });
+                            }
+                            if ui
+                                .button(retry_relaunch_label)
+                                .icon(IconName::Play)
+                                .primary()
+                                .disabled(busy)
+                                .clicked()
+                            {
+                                ui.close_dialog("running_process_blocked");
+                                pending = Some(UiAction::RetryWithKill {
+                                    apps: apps.clone(),
+                                    request: req.clone(),
+                                    relaunch_after: true,
+                                });
+                            }
+                        } else if ui
                             .button("关闭进程并重试")
                             .primary()
                             .disabled(busy)
@@ -3699,6 +3844,7 @@ impl ScoopApp {
                             pending = Some(UiAction::RetryWithKill {
                                 apps: apps.clone(),
                                 request: req.clone(),
+                                relaunch_after: false,
                             });
                         }
                     });
@@ -5064,6 +5210,25 @@ mod tests {
             supports_github_autoupdate: true,
         });
         app.set_page(NavPage::GitInstall);
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+
+        // Render Tasks page with blocked cleanup retry banner
+        app.blocked_retry = Some((
+            vec!["arke".into()],
+            TaskRequest {
+                title: "清理所有旧版本".into(),
+                scoop_args: vec!["cleanup".into(), "*".into()],
+                expectation: TaskExpectation::None,
+                kill_apps_first: Vec::new(),
+                relaunch_apps_after: Vec::new(),
+                auto_shim_after_install: false,
+                sync_local_checkver: false,
+                cleanup_after_update: Vec::new(),
+                quiet: false,
+            },
+        ));
+        app.set_page(NavPage::Tasks);
         ctx.frame(&mut target, &mut app);
         ctx.frame(&mut target, &mut app);
 

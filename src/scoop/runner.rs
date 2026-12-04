@@ -708,6 +708,7 @@ pub fn spawn_check_local_manifests(
             },
             blocked_by_running: Vec::new(),
             failed_request: None,
+            relaunched_apps: Vec::new(),
             quiet: false,
             was_bucket_sync: false,
         });
@@ -882,6 +883,7 @@ fn run_fast_parallel_sync(
         failure_reason: if all_git_ok { None } else { first_error },
         blocked_by_running: Vec::new(),
         failed_request: if all_git_ok { None } else { Some(request) },
+        relaunched_apps: Vec::new(),
         quiet,
         was_bucket_sync: true,
     });
@@ -1018,6 +1020,7 @@ pub fn spawn_custom_ps_task(
                     failure_reason: Some(reason),
                     blocked_by_running: Vec::new(),
                     failed_request: None,
+                    relaunched_apps: Vec::new(),
                     quiet: false,
                     was_bucket_sync: false,
                 });
@@ -1087,6 +1090,7 @@ pub fn spawn_custom_ps_task(
             },
             blocked_by_running: Vec::new(),
             failed_request: None,
+            relaunched_apps: Vec::new(),
             quiet: false,
             was_bucket_sync: false,
         });
@@ -1168,6 +1172,7 @@ pub fn spawn_scoop_task(
                     failure_reason: Some(reason),
                     blocked_by_running: Vec::new(),
                     failed_request: Some(request),
+                    relaunched_apps: Vec::new(),
                     quiet,
                     was_bucket_sync,
                 });
@@ -1344,6 +1349,44 @@ pub fn spawn_scoop_task(
             }
         }
 
+        let mut relaunched_apps = Vec::new();
+        if outcome.success && !request.relaunch_apps_after.is_empty() {
+            for app_name in &request.relaunch_apps_after {
+                if let Some(inst) = post_snapshot
+                    .installed
+                    .iter()
+                    .find(|a| a.name.eq_ignore_ascii_case(app_name))
+                {
+                    if let Some(ref exe) = inst.launch_exe {
+                        match launch_executable(exe, inst.launch_args.as_deref()) {
+                            Ok(()) => {
+                                relaunched_apps.push(inst.name.clone());
+                                let _ = tx.send(WorkerMessage::TaskOutput(LogLine {
+                                    text: format!("> 已重新打开: {}", inst.name),
+                                    is_err: false,
+                                }));
+                            }
+                            Err(err) => {
+                                let _ = tx.send(WorkerMessage::TaskOutput(LogLine {
+                                    text: format!("> 重新打开 {} 失败: {err}", inst.name),
+                                    is_err: true,
+                                }));
+                            }
+                        }
+                    } else {
+                        let _ = tx.send(WorkerMessage::TaskOutput(LogLine {
+                            text: format!(
+                                "> 跳过重新打开 {}: 未在清单中找到可启动的主程序",
+                                inst.name
+                            ),
+                            is_err: false,
+                        }));
+                    }
+                }
+            }
+            waker.wake();
+        }
+
         let _ = tx.send(WorkerMessage::SnapshotReady(post_snapshot));
         let _ = tx.send(WorkerMessage::TaskFinished {
             title,
@@ -1352,6 +1395,7 @@ pub fn spawn_scoop_task(
             failure_reason: outcome.failure_reason,
             blocked_by_running: outcome.blocked_by_running,
             failed_request: if outcome.success { None } else { Some(request) },
+            relaunched_apps,
             quiet,
             was_bucket_sync,
         });
